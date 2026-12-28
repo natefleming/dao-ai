@@ -5371,6 +5371,70 @@ def _link_and_grant_trace(
     )
 
 
+def _provision_agentbricks_stores_for_app(
+    config: AppConfig,
+    *,
+    dry_run: bool,
+    as_mcp: bool = False,
+) -> None:
+    """Create referenced Agent Bricks stores and grant the deployed App's SP WRITE.
+
+    The bundle-path counterpart of the SDK deploy's store provisioning. No-op when
+    the config references no stores, when ``app.manage_permissions`` is false, or
+    when the App runs as an App Space's shared principal (granting that would widen
+    access for every app in the space). Best-effort: never fails the deploy.
+    """
+    from dao_ai.providers.agentbricks import (
+        collect_agentbricks_stores,
+        provision_agentbricks_stores,
+    )
+
+    if not (config.app and collect_agentbricks_stores(config)):
+        return
+    if not config.app.manage_permissions:
+        logger.info(
+            "app.manage_permissions=false — skipping Agent Bricks store "
+            "provisioning; grant the App SP WRITE on each store manually."
+        )
+        return
+    if dry_run:
+        logger.info(
+            "[DRY RUN] Would create referenced Agent Bricks stores and grant the "
+            "App SP WRITE."
+        )
+        return
+
+    from databricks.sdk import WorkspaceClient
+
+    app_name: str = app_name_for(config.app.name, as_mcp=as_mcp)
+    try:
+        w = WorkspaceClient()
+        app = w.apps.get(name=app_name)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            f"Could not resolve App {app_name!r} for Agent Bricks store grants "
+            f"({type(e).__name__}: {e}); grant its SP WRITE on each store manually."
+        )
+        return
+    sp_id: Optional[str] = app.service_principal_client_id
+    if not sp_id:
+        logger.warning(
+            f"App {app_name!r} has no service_principal_client_id; skipping "
+            "Agent Bricks store grants."
+        )
+        return
+    if config.app.app_space is not None:
+        from dao_ai.apps.resources import is_shared_space_principal
+
+        if is_shared_space_principal(config.app.app_space.resolve(w), sp_id):
+            logger.warning(
+                "App runs as the App Space's shared service principal; skipping "
+                "Agent Bricks store grants. Ask the space admin to grant it WRITE."
+            )
+            return
+    provision_agentbricks_stores(w, sp_id, config)
+
+
 def _wait_for_resource_deleted(
     kind: str,
     name: str,
@@ -5669,6 +5733,8 @@ def deploy_app_bundle(
         # Between deploy and run: link the trace destination + grant the App SP
         # so spans actually persist (otherwise silently dropped on Apps).
         _link_and_grant_trace(config, dry_run=dry_run, as_mcp=as_mcp)
+        # Agent Bricks stores must exist and be granted before the app serves.
+        _provision_agentbricks_stores_for_app(config, dry_run=dry_run, as_mcp=as_mcp)
 
     if run:
         _exec_bundle_command(

@@ -51,7 +51,18 @@ def stub_agentkit(monkeypatch: pytest.MonkeyPatch):
             """Recall facts."""
             return "ok"
 
-        return [remember, recall]
+        @tool
+        def forget(fact: str, topic: str) -> str:
+            """Forget a fact."""
+            return "ok"
+
+        @tool
+        def list_memories() -> str:
+            """List memories."""
+            return "ok"
+
+        # Mirrors databricks-agentbricks 0.14's memory_tools() return order.
+        return [remember, recall, forget, list_memories]
 
     pkg = types.ModuleType("databricks_agentkit")
     lg = types.ModuleType("databricks_agentkit.langgraph")
@@ -73,7 +84,9 @@ def stub_agentkit(monkeypatch: pytest.MonkeyPatch):
 
 class TestSessionStoreCheckpointer:
     def test_storage_type_is_session_store(self) -> None:
-        c = CheckpointerModel(name="c", session_store=SessionStoreModel(name="s"))
+        c = CheckpointerModel(
+            name="c", session_store=SessionStoreModel(name="sess-store")
+        )
         assert c.storage_type == StorageType.SESSION_STORE
 
     def test_database_without_session_store_is_postgres(self) -> None:
@@ -88,7 +101,7 @@ class TestSessionStoreCheckpointer:
             CheckpointerModel(
                 name="c",
                 database={"name": "db", "project": "proj"},
-                session_store=SessionStoreModel(name="s"),
+                session_store=SessionStoreModel(name="sess-store"),
             )
 
     def test_manager_dispatch_and_cache(self, stub_agentkit) -> None:
@@ -96,7 +109,7 @@ class TestSessionStoreCheckpointer:
         from dao_ai.memory.session_store import SessionStoreCheckpointerManager
 
         c = CheckpointerModel(
-            name="c", session_store=SessionStoreModel(name="my_store")
+            name="c", session_store=SessionStoreModel(name="my-store")
         )
         mgr = CheckpointManager.instance(c)
         assert isinstance(mgr, SessionStoreCheckpointerManager)
@@ -104,7 +117,7 @@ class TestSessionStoreCheckpointer:
         assert CheckpointManager.instance(c) is mgr
 
         ckpt = mgr.checkpointer()
-        assert ckpt.session_store_name == "my_store"
+        assert ckpt.session_store_name == "my-store"
         # saver instance is cached on the manager
         assert mgr.checkpointer() is ckpt
 
@@ -121,7 +134,7 @@ class TestAgentbricksMemoryTools:
                 "name": "agent_memory",
                 "function": {
                     "type": "agentbricks_memory",
-                    "store": "s",
+                    "store": "mem-store",
                     "actor": "alice",
                 },
             }
@@ -129,11 +142,50 @@ class TestAgentbricksMemoryTools:
         assert isinstance(m.function, AgentbricksMemoryToolModel)
         assert m.function.type == FunctionType.AGENTBRICKS_MEMORY.value
 
-    def test_as_tools_returns_remember_and_recall(self, stub_agentkit) -> None:
-        model = AgentbricksMemoryToolModel(store="my_store", actor="alice")
+    def test_as_tools_returns_every_library_tool_by_default(
+        self, stub_agentkit
+    ) -> None:
+        model = AgentbricksMemoryToolModel(store="my-store", actor="alice")
         tools = model.as_tools()
-        assert [t.name for t in tools] == ["remember", "recall"]
-        assert stub_agentkit == {"actor": "alice", "store": "my_store"}
+        assert [t.name for t in tools] == [
+            "remember",
+            "recall",
+            "forget",
+            "list_memories",
+        ]
+        assert stub_agentkit == {"actor": "alice", "store": "my-store"}
+
+    def test_tools_subset_keeps_library_order(self, stub_agentkit) -> None:
+        model = AgentbricksMemoryToolModel(
+            store="my-store", actor="alice", tools=["list_memories", "recall"]
+        )
+        assert [t.name for t in model.as_tools()] == ["recall", "list_memories"]
+
+    def test_unknown_tool_name_rejected_by_config(self) -> None:
+        with pytest.raises(ValueError, match="list_memories"):
+            AgentbricksMemoryToolModel(
+                store="mem-store", actor="alice", tools=["erase"]
+            )
+
+    def test_empty_tools_list_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            AgentbricksMemoryToolModel(store="mem-store", actor="alice", tools=[])
+
+    def test_tool_missing_from_installed_library_fails_loudly(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An older agentbricks without forget/list_memories must not silently
+        drop a tool the config asked for."""
+        lg = sys.modules["databricks_agentkit.langgraph"]
+        full = lg.memory_tools
+        monkeypatch.setattr(
+            lg, "memory_tools", lambda actor, store=None: full(actor, store)[:2]
+        )
+        model = AgentbricksMemoryToolModel(
+            store="mem-store", actor="alice", tools=["forget"]
+        )
+        with pytest.raises(ValueError, match="not provided"):
+            model.as_tools()
 
     def test_actor_falls_back_to_current_user(
         self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
@@ -274,3 +326,369 @@ class TestSessionScopedSaver:
         wrapper, inner = self._wrapper()
         wrapper.get_tuple({"configurable": {"thread_id": "abc"}})
         assert inner.seen[0]["configurable"]["actor_id"] == "abc"
+
+
+# ---------------------------------------------------------------------------
+# Store-name validation
+# ---------------------------------------------------------------------------
+
+
+class TestStoreNameValidation:
+    @pytest.mark.parametrize("name", ["abc", "dao-ai-session-store", "a1-b2", "x" * 55])
+    def test_valid_names_accepted(self, name: str) -> None:
+        assert SessionStoreModel(name=name).name == name
+        assert AgentbricksMemoryToolModel(store=name, actor="a").store == name
+
+    @pytest.mark.parametrize(
+        "name", ["ab", "my_store", "Upper-case", "-lead", "trail-", "x" * 56]
+    )
+    def test_invalid_names_rejected(self, name: str) -> None:
+        with pytest.raises(ValueError, match="Invalid Agent Bricks store name"):
+            SessionStoreModel(name=name)
+        with pytest.raises(ValueError, match="Invalid Agent Bricks store name"):
+            AgentbricksMemoryToolModel(store=name, actor="a")
+
+    def test_variable_reference_is_not_checked_until_resolved(self) -> None:
+        model = SessionStoreModel(name={"env": "SESSION_STORE", "default_value": "x_y"})
+        assert model.name is not None
+
+    def test_memory_store_may_be_omitted(self) -> None:
+        assert AgentbricksMemoryToolModel(actor="a").store is None
+
+
+# ---------------------------------------------------------------------------
+# Store provisioning + grants
+# ---------------------------------------------------------------------------
+
+
+class _FakeError(Exception):
+    def __init__(self, error_code: str) -> None:
+        super().__init__(error_code)
+        self.error_code = error_code
+
+
+class _FakeStore:
+    def __init__(self, name: str, grants: list, fail_grant: bool = False) -> None:
+        self.name = name
+        self._grants = grants
+        self._fail_grant = fail_grant
+
+    def grant_permission(self, principal_id: str, *, permission: str) -> None:
+        if self._fail_grant:
+            raise _FakeError("PERMISSION_DENIED")
+        self._grants.append((self.name, principal_id, permission))
+
+
+class _FakeStores:
+    def __init__(
+        self, existing: set[str], grants: list, *, get_error: str | None = None
+    ):
+        self.existing = set(existing)
+        self.created: list[str] = []
+        self._grants = grants
+        self._get_error = get_error
+        self.fail_grant = False
+
+    def get(self, name: str) -> _FakeStore:
+        if self._get_error:
+            raise _FakeError(self._get_error)
+        if name not in self.existing:
+            raise _FakeError("RESOURCE_DOES_NOT_EXIST")
+        return _FakeStore(name, self._grants, self.fail_grant)
+
+    def create(
+        self, name: str | None = None, display_name: str | None = None
+    ) -> _FakeStore:
+        created = name or display_name
+        assert created is not None
+        self.created.append(created)
+        self.existing.add(created)
+        return _FakeStore(created, self._grants, self.fail_grant)
+
+
+class TestProvisionAgentbricksStores:
+    @pytest.fixture
+    def fake_client(self, monkeypatch: pytest.MonkeyPatch):
+        grants: list = []
+        sessions = _FakeStores({"existing-session"}, grants)
+        memories = _FakeStores(set(), grants)
+
+        class FakeClient:
+            def __init__(self, w) -> None:
+                self.session_stores = sessions
+                self.memory_stores = memories
+
+        pkg = types.ModuleType("databricks_agentkit")
+        pkg.AgentKitClient = FakeClient
+        monkeypatch.setitem(sys.modules, "databricks_agentkit", pkg)
+        return sessions, memories, grants
+
+    def _refs(self, session=None, memory=None):
+        from dao_ai.config import AgentbricksMemoryToolModel, SessionStoreModel
+        from dao_ai.providers import agentbricks
+
+        holder = []
+        if session is not None:
+            holder.append(SessionStoreModel(**session))
+        if memory is not None:
+            holder.append(AgentbricksMemoryToolModel(**memory))
+        return agentbricks, holder
+
+    def test_collects_and_dedupes_with_strictest_create_flag(self) -> None:
+        from dao_ai.providers.agentbricks import (
+            AgentbricksStoreRef,
+            collect_agentbricks_stores,
+        )
+
+        a = SessionStoreModel(name="shared-store")
+        b = SessionStoreModel(name="shared-store", create_if_missing=False)
+        m = AgentbricksMemoryToolModel(store="mem-store", actor="x")
+        no_store = AgentbricksMemoryToolModel(actor="x")
+        refs = collect_agentbricks_stores([a, {"k": b}, (m, no_store)])  # type: ignore[arg-type]
+        assert refs == [
+            AgentbricksStoreRef("session", "shared-store", False),
+            AgentbricksStoreRef("memory", "mem-store", True),
+        ]
+
+    def test_creates_missing_and_grants_all(self, fake_client) -> None:
+        sessions, memories, grants = fake_client
+        agentbricks, holder = self._refs(
+            session={"name": "new-session"},
+            memory={"store": "new-memory", "actor": "x"},
+        )
+        holder.append(SessionStoreModel(name="existing-session"))
+        agentbricks.provision_agentbricks_stores(object(), "sp-123", holder)  # type: ignore[arg-type]
+        assert sessions.created == ["new-session"]
+        assert memories.created == ["new-memory"]
+        assert sorted(grants) == [
+            ("existing-session", "sp-123", "WRITE"),
+            ("new-memory", "sp-123", "WRITE"),
+            ("new-session", "sp-123", "WRITE"),
+        ]
+
+    def test_create_if_missing_false_skips_create_and_grant(self, fake_client) -> None:
+        sessions, _, grants = fake_client
+        agentbricks, holder = self._refs(
+            session={"name": "absent-store", "create_if_missing": False}
+        )
+        agentbricks.provision_agentbricks_stores(object(), "sp", holder)  # type: ignore[arg-type]
+        assert sessions.created == []
+        assert grants == []
+
+    def test_lookup_error_other_than_not_found_does_not_create(
+        self, fake_client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sessions, _, grants = fake_client
+        monkeypatch.setattr(sessions, "_get_error", "PERMISSION_DENIED")
+        agentbricks, holder = self._refs(session={"name": "any-store"})
+        agentbricks.provision_agentbricks_stores(object(), "sp", holder)  # type: ignore[arg-type]
+        assert sessions.created == []
+        assert grants == []
+
+    def test_grant_failure_is_non_fatal(self, fake_client) -> None:
+        sessions, _, grants = fake_client
+        sessions.fail_grant = True
+        agentbricks, holder = self._refs(session={"name": "existing-session"})
+        agentbricks.provision_agentbricks_stores(object(), "sp", holder)  # type: ignore[arg-type]
+        assert grants == []
+
+    def test_no_stores_is_a_no_op(self) -> None:
+        from dao_ai.providers.agentbricks import provision_agentbricks_stores
+
+        provision_agentbricks_stores(object(), "sp", [])  # type: ignore[arg-type]
+
+
+class TestBundlePathStoreProvisioning:
+    """``agent up`` bundle path: stores are provisioned for the deployed App SP."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch: pytest.MonkeyPatch):
+        from dao_ai.providers import agentbricks
+
+        recorded: list = []
+        monkeypatch.setattr(
+            agentbricks,
+            "collect_agentbricks_stores",
+            lambda config: [
+                agentbricks.AgentbricksStoreRef("session", "s-store", True)
+            ],
+        )
+        monkeypatch.setattr(
+            agentbricks,
+            "provision_agentbricks_stores",
+            lambda w, sp, config: recorded.append(sp),
+        )
+
+        class FakeApps:
+            def get(self, name: str):
+                return types.SimpleNamespace(service_principal_client_id="app-sp")
+
+        import databricks.sdk
+
+        monkeypatch.setattr(
+            databricks.sdk,
+            "WorkspaceClient",
+            lambda: types.SimpleNamespace(apps=FakeApps()),
+        )
+        return recorded
+
+    @staticmethod
+    def _config(manage_permissions: bool = True):
+        app = types.SimpleNamespace(
+            name="my_app", manage_permissions=manage_permissions, app_space=None
+        )
+        return types.SimpleNamespace(app=app)
+
+    def test_grants_the_deployed_app_sp(self, calls) -> None:
+        from dao_ai.cli import _provision_agentbricks_stores_for_app
+
+        _provision_agentbricks_stores_for_app(self._config(), dry_run=False)  # type: ignore[arg-type]
+        assert calls == ["app-sp"]
+
+    def test_dry_run_does_nothing(self, calls) -> None:
+        from dao_ai.cli import _provision_agentbricks_stores_for_app
+
+        _provision_agentbricks_stores_for_app(self._config(), dry_run=True)  # type: ignore[arg-type]
+        assert calls == []
+
+    def test_manage_permissions_false_does_nothing(self, calls) -> None:
+        from dao_ai.cli import _provision_agentbricks_stores_for_app
+
+        _provision_agentbricks_stores_for_app(
+            self._config(manage_permissions=False),
+            dry_run=False,  # type: ignore[arg-type]
+        )
+        assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Memory (Dreamer) pipelines
+# ---------------------------------------------------------------------------
+
+
+class _FakeApiClient:
+    def __init__(self, pages: list[dict], fail: bool = False) -> None:
+        self.pages = pages
+        self.calls: list[tuple] = []
+        self.fail = fail
+
+    def do(self, method: str, path: str, query=None, body=None):
+        self.calls.append((method, path, query, body))
+        if self.fail:
+            raise RuntimeError("boom")
+        if method == "GET":
+            token = (query or {}).get("page_token")
+            index = int(token) if token else 0
+            return self.pages[index] if index < len(self.pages) else {}
+        return {"name": "memory-pipelines/new-id"}
+
+
+def _spec(**overrides):
+    from dao_ai.providers.agentbricks import MemoryPipelineSpec
+
+    values = dict(
+        session_store="sess-store",
+        memory_store="mem-store",
+        trigger="always-on",
+        model=None,
+        instructions=None,
+        display_name=None,
+    )
+    values.update(overrides)
+    return MemoryPipelineSpec(**values)
+
+
+class TestMemoryPipelines:
+    def test_pipeline_config_collected_and_store_added(self) -> None:
+        from dao_ai.providers.agentbricks import (
+            AgentbricksStoreRef,
+            collect_agentbricks_stores,
+            collect_memory_pipelines,
+        )
+
+        store = SessionStoreModel(
+            name="sess-store",
+            memory_pipeline={"memory_store": "mem-store", "instructions": "prefs"},
+        )
+        assert collect_memory_pipelines([store]) == [  # type: ignore[arg-type]
+            _spec(instructions="prefs")
+        ]
+        assert AgentbricksStoreRef("memory", "mem-store", True) in (
+            collect_agentbricks_stores([store])  # type: ignore[arg-type]
+        )
+
+    def test_invalid_pipeline_memory_store_rejected(self) -> None:
+        with pytest.raises(ValueError, match="Invalid Agent Bricks store name"):
+            SessionStoreModel(
+                name="sess-store", memory_pipeline={"memory_store": "m_s"}
+            )
+
+    def test_unknown_trigger_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            SessionStoreModel(
+                name="sess-store",
+                memory_pipeline={"memory_store": "mem-store", "trigger": "hourly"},
+            )
+
+    def test_creates_when_absent(self) -> None:
+        from dao_ai.providers.agentbricks import ensure_memory_pipeline
+
+        api = _FakeApiClient([{"memory_pipelines": []}])
+        w = types.SimpleNamespace(api_client=api)
+        ensure_memory_pipeline(w, _spec(model="m1", display_name="dn"))  # type: ignore[arg-type]
+        method, path, _, body = api.calls[-1]
+        assert (method, path) == ("POST", "/api/2.0/agents/memory-pipelines")
+        assert body == {
+            "session_store": "session-stores/sess-store",
+            "memory_store": "memory-stores/mem-store",
+            "dreamer_policy": {"trigger": "ALWAYS_ON", "model": "m1"},
+            "display_name": "dn",
+        }
+
+    def test_finds_existing_across_pages_and_patches_only_drift(self) -> None:
+        from dao_ai.providers.agentbricks import ensure_memory_pipeline
+
+        existing = {
+            "name": "memory-pipelines/p1",
+            "session_store": "session-stores/sess-store",
+            "memory_store": "memory-stores/mem-store",
+            "dreamer_policy": {"trigger": "MANUAL_ONLY", "model": "server-default"},
+        }
+        api = _FakeApiClient(
+            [
+                {
+                    "memory_pipelines": [{"name": "memory-pipelines/other"}],
+                    "next_page_token": "1",
+                },
+                {"memory_pipelines": [existing]},
+            ]
+        )
+        w = types.SimpleNamespace(api_client=api)
+        ensure_memory_pipeline(w, _spec(trigger="scheduled"))  # type: ignore[arg-type]
+        method, path, query, body = api.calls[-1]
+        assert (method, path) == ("PATCH", "/api/2.0/agents/memory-pipelines/p1")
+        # model unset in config → server value left alone
+        assert query == {"update_mask": "dreamer_policy.trigger"}
+        assert body == {
+            "name": "memory-pipelines/p1",
+            "dreamer_policy": {"trigger": "SCHEDULED"},
+        }
+
+    def test_up_to_date_pipeline_is_not_patched(self) -> None:
+        from dao_ai.providers.agentbricks import ensure_memory_pipeline
+
+        existing = {
+            "name": "memory-pipelines/p1",
+            "session_store": "session-stores/sess-store",
+            "memory_store": "memory-stores/mem-store",
+            "dreamer_policy": {"trigger": "ALWAYS_ON"},
+        }
+        api = _FakeApiClient([{"memory_pipelines": [existing]}])
+        ensure_memory_pipeline(types.SimpleNamespace(api_client=api), _spec())  # type: ignore[arg-type]
+        assert [c[0] for c in api.calls] == ["GET"]
+
+    def test_api_failure_is_non_fatal(self) -> None:
+        from dao_ai.providers.agentbricks import ensure_memory_pipeline
+
+        api = _FakeApiClient([], fail=True)
+        ensure_memory_pipeline(types.SimpleNamespace(api_client=api), _spec())  # type: ignore[arg-type]

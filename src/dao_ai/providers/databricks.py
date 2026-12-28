@@ -92,6 +92,7 @@ from dao_ai.config import (
     value_of,
 )
 from dao_ai.models import get_latest_model_version
+from dao_ai.providers.agentbricks import provision_agentbricks_stores
 from dao_ai.providers.base import ServiceProvider
 from dao_ai.utils import (
     dao_ai_version,
@@ -2326,6 +2327,10 @@ class DatabricksProvider(ServiceProvider):
                     _grant_uc_secret_read_to_principal(
                         self.w, sp_id, secret_full_names
                     )
+
+                # Create referenced Agent Bricks Session/Memory Stores and grant
+                # the endpoint SP WRITE (they are not serving-endpoint resources).
+                provision_agentbricks_stores(self.w, sp_id, config)
             except Exception as e:
                 logger.warning(
                     "Failed to grant trace-persistence privileges to Model Serving SP",
@@ -3313,6 +3318,10 @@ class DatabricksProvider(ServiceProvider):
                         _grant_uc_secret_read_to_principal(
                             self.w, str(sp_id), secret_full_names
                         )
+
+                    # Create referenced Agent Bricks Session/Memory Stores and
+                    # grant the App SP WRITE (they are not App resource types).
+                    provision_agentbricks_stores(self.w, str(sp_id), config)
             except Exception as e:
                 logger.warning(
                     "Failed to grant trace-persistence privileges to App SP",

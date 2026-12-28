@@ -1,0 +1,90 @@
+# yaml-language-server: $schema=../../../schemas/model_config_schema.json
+
+# =============================================================================
+# Agent Bricks Durable Runtime (DurableAgentServer) — Databricks Apps
+# =============================================================================
+# Serves the agent through the Agent Bricks DurableAgentServer in addition to
+# the standard /invocations route and chat UI:
+#
+#   POST /api/invocations                    sync, stream: true (SSE), or
+#                                            background: true (202 + status_url)
+#   GET  /api/invocations/{id}               status and result
+#   GET  /api/invocations/{id}/events?after=N   replay / reconnect
+#
+# The client-chosen UUID `id` is an idempotency key (reusing it with a different
+# body returns 409), and invocations sharing a `session_id` run in order. The
+# `session_id` is the dao-ai thread_id, so it also keys the checkpointer.
+#
+# With `runtime_store`, invocation state lives in Lakebase: results and events
+# survive restarts and redeploys, any replica can serve polling, and interrupted
+# service-principal work is replayed (`recovery: true`, at-least-once).
+# On-behalf-of-user invocations are never recovered: the user's token stays in
+# memory for the first attempt only.
+#
+# Request body:
+#   {"id": "<uuid>", "session_id": "case-123",
+#    "input": {"input": [{"role": "user", "content": "..."}]},
+#    "background": true}
+#
+# Databricks Apps only. Compare app.background (background_research.yaml), which
+# adds kickoff/poll/cancel to /invocations and also works on Model Serving.
+
+parameters:
+  catalog:
+    description: Unity Catalog catalog name
+    default: retail_consumer_goods
+  schema:
+    description: Schema within the catalog
+    default: dao_ai
+  llm:
+    description: Chat serving endpoint used by the agent
+    default: databricks-claude-sonnet-5
+  lakebase_project:
+    description: Autoscaling Lakebase project holding the runtime store
+    default: retail-consumer-goods
+
+schemas:
+  demo_schema: &demo_schema
+    catalog_name: ${var.catalog}
+    schema_name: ${var.schema}
+
+resources:
+  models:
+    default_llm: &default_llm
+      name: ${var.llm}
+      max_tokens: 2048
+
+  databases:
+    # Declared here so the App gets a `postgres` resource (CAN_CONNECT_AND_CREATE)
+    # for its service principal; the runtime connects as that principal.
+    runtime_db: &runtime_db
+      name: durable-runtime-db
+      project: ${var.lakebase_project}
+      description: "Agent Bricks runtime store (invocations, events, results)"
+
+agents:
+  assistant: &assistant
+    name: assistant
+    description: "General assistant served through the durable runtime"
+    model: *default_llm
+    prompt: |
+      You are a concise, helpful assistant.
+
+app:
+  name: durable_runtime_dao
+  description: "dao-ai agent on the Agent Bricks DurableAgentServer"
+  log_level: INFO
+
+  agents:
+  - *assistant
+
+  orchestration:
+    swarm:
+      default_agent: *assistant
+
+  durable_runtime:
+    runtime_store: *runtime_db
+    schema_name: agentbricks_runtime
+    recovery: true
+    # Exact origins allowed to call /api/invocations from a browser.
+    allowed_origins: []

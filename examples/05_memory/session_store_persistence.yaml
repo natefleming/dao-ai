@@ -15,24 +15,22 @@
 #    library's thread_config: `actor or session_id`), so no extra config needed.
 #
 # 2. MEMORY TOOLS — a first-class `agentbricks_memory` tool exposes the
-#    `remember` / `recall` tools backed by the Databricks Agents Managed Memory
-#    API, scoped to an `actor` (defaults to the runtime identity).
+#    `remember` / `recall` / `forget` / `list_memories` tools backed by the
+#    Databricks Agents Managed Memory API, scoped to an `actor` (defaults to the
+#    runtime identity). `tools:` narrows the set the agent sees.
 #
-# Prerequisites — both backing resources must already exist. Create them once
-# (Python, databricks-agentbricks installed):
-#   from databricks_agentkit.client import AgentKitClient
-#   c = AgentKitClient()
-#   c.session_stores.create(name="dao-ai-session-store")
-#   c.memory_stores.create(display_name="dao-ai-agent-memory")
-# Names must be 3-55 chars, lowercase letters/digits/hyphens.
+# 3. MEMORY PIPELINE — `session_store.memory_pipeline` provisions a server-side
+#    Agent Bricks ("Dreamer") pipeline that distills this Session Store's
+#    conversations into the Memory Store, so facts the user never explicitly
+#    asked to remember become recallable in later conversations.
 #
-# Grants — the deployed agent runs as its own service principal (the Model
-# Serving endpoint SP, or the App SP), which is NOT automatically granted on
-# these stores. Grant each deploy SP WRITE on both, or runtime calls 403:
-#   c.session_stores._grant_permission(c.session_stores.get("dao-ai-session-store"),
-#                                      "<sp-client-id>", permission="WRITE")
-#   c.memory_stores._grant_permission(c.memory_stores.get("dao-ai-agent-memory"),
-#                                     "<sp-client-id>", permission="WRITE")
+# Provisioning — at deploy time dao-ai creates both stores when they do not
+# exist (`create_if_missing: false` opts out), creates or reconciles the memory
+# pipeline, and grants the deployed runtime identity (the App SP, or the Model
+# Serving endpoint SP from `app.service_principal`) WRITE on both stores. Grants
+# need `app.manage_permissions` (default true) and a deployer who created the
+# stores or is a workspace admin. Store names must be 3-55 chars, lowercase
+# letters/digits/hyphens.
 
 # =============================================================================
 # PARAMETERS
@@ -48,10 +46,10 @@ parameters:
     description: Chat/reasoning serving endpoint for the agent
     default: databricks-claude-sonnet-4-5
   session_store:
-    description: Databricks Session Store name backing the checkpointer (must already exist)
+    description: Databricks Session Store name backing the checkpointer (created at deploy if missing)
     default: dao-ai-session-store
   memory_store:
-    description: Databricks Agents memory-store name for the remember/recall tools (must already exist)
+    description: Databricks Agents memory-store name for the memory tools (created at deploy if missing)
     default: dao-ai-agent-memory
   memory_actor:
     description: Identity that owns the remember/recall memories (per-user isolation)
@@ -76,9 +74,17 @@ memory: &memory
     name: session_store_checkpointer
     session_store:                           # selects the Session Store backend
       name: ${var.session_store}
+      # Distill sessions into long-term memory server-side. `always-on` runs
+      # continuously; `scheduled` about every 24 hours; `manual` only on demand.
+      memory_pipeline:
+        memory_store: ${var.memory_store}
+        trigger: always-on
+        instructions: |
+          Keep durable facts about the user: name, role, and stable preferences.
+          Ignore one-off request details. Never store credentials or secrets.
 
 # =============================================================================
-# TOOLS — long-term remember/recall on Databricks Agents Managed Memory
+# TOOLS — long-term memory on Databricks Agents Managed Memory
 # =============================================================================
 tools:
   agent_memory_tool: &agent_memory_tool
@@ -91,11 +97,13 @@ tools:
       # (OBO user / service principal) — which requires that lookup to succeed
       # at build time and yields SP-scoped (shared) memory in an App.
       actor: ${var.memory_actor}
+      # Optional: bind a subset. Omit to bind every memory tool.
+      tools: [remember, recall, forget, list_memories]
 
 agents:
   memory_agent: &memory_agent
     name: memory_agent
-    description: "Assistant with Session Store checkpointing + agentbricks memory tools"
+    description: "Assistant with Session Store checkpointing, memory tools and distillation"
     model: *default_llm
     tools:
     - *agent_memory_tool
@@ -108,6 +116,8 @@ agents:
       - Use `remember` to persist durable facts the user shares about themselves
         (name, role, stable preferences).
       - Use `recall` to look up what you know before answering personal questions.
+      - Use `forget` when the user asks you to drop something you remembered.
+      - Use `list_memories` when the user asks what you know about them.
       Do not store transient or one-off request details.
 
 # =============================================================================

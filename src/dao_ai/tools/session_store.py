@@ -1,8 +1,9 @@
 """Agentbricks long-term memory tools for DAO AI agents.
 
 Wraps ``databricks_agentkit.langgraph.memory_tools`` (from the
-``databricks-agentbricks`` package), which returns two tools — ``remember`` and
-``recall`` — backed by the Databricks Agents Managed Memory API. The ``actor``
+``databricks-agentbricks`` package), which returns ``remember``, ``recall``,
+``forget`` and ``list_memories`` — backed by the Databricks Agents Managed Memory
+API. A config may narrow that set via ``tools``. The ``actor``
 owning the memories is captured in the tool closures (per-user isolation) and is
 never exposed to the model.
 
@@ -13,6 +14,8 @@ facts.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from langchain_core.tools import BaseTool, BaseToolkit
 from loguru import logger
 from pydantic import ConfigDict, Field
@@ -21,7 +24,7 @@ from dao_ai.config import AnyVariable, value_of
 
 
 class AgentbricksMemoryToolkit(BaseToolkit):
-    """Toolkit bundling the agentbricks ``remember`` and ``recall`` tools."""
+    """Toolkit bundling the agentbricks long-term memory tools."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
     tools: list[BaseTool] = Field(default_factory=list)
@@ -69,8 +72,9 @@ def _resolve_actor(actor: AnyVariable | None) -> str:
 def create_agentbricks_memory_tools(
     store: AnyVariable | None = None,
     actor: AnyVariable | None = None,
+    tools: Sequence[str] | None = None,
 ) -> AgentbricksMemoryToolkit:
-    """Create the agentbricks ``remember``/``recall`` memory toolkit.
+    """Create the agentbricks long-term memory toolkit.
 
     Args:
         store: Databricks Agents memory-store name. When ``None``, the library
@@ -78,10 +82,16 @@ def create_agentbricks_memory_tools(
         actor: Identity owning the memories (a single partition for the built
             tools, not per request). When ``None``, resolves the ambient identity
             and raises if it cannot be resolved.
+        tools: Names of the memory tools to bind (``remember``, ``recall``,
+            ``forget``, ``list_memories``). When ``None``, every tool the library
+            provides is bound.
 
     Returns:
-        An :class:`AgentbricksMemoryToolkit` exposing the ``remember`` and
-        ``recall`` tools (empty when no store is configured).
+        An :class:`AgentbricksMemoryToolkit` exposing the selected tools (empty
+        when no store is configured).
+
+    Raises:
+        ValueError: If ``tools`` names a tool the installed library does not provide.
     """
     store_value: str | None = value_of(store) if store is not None else None
     actor_value: str = _resolve_actor(actor)
@@ -90,11 +100,23 @@ def create_agentbricks_memory_tools(
     # runtime; ``memory_tools`` is re-exported from the ``langgraph`` package.
     from databricks_agentkit.langgraph import memory_tools
 
-    tools: list[BaseTool] = list(memory_tools(actor=actor_value, store=store_value))
+    provided: list[BaseTool] = list(memory_tools(actor=actor_value, store=store_value))
+    selected: list[BaseTool] = provided
+    # An unbound store yields no tools; there is nothing to select from then.
+    if tools is not None and provided:
+        available: set[str] = {tool.name for tool in provided}
+        missing: list[str] = [name for name in tools if name not in available]
+        if missing:
+            raise ValueError(
+                f"agentbricks memory tools {missing} are not provided by the "
+                f"installed databricks-agentbricks (available: {sorted(available)})."
+            )
+        wanted: set[str] = set(tools)
+        selected = [tool for tool in provided if tool.name in wanted]
     logger.debug(
         "Created agentbricks memory toolkit",
         store=store_value,
-        tool_count=len(tools),
-        tools=[tool.name for tool in tools if isinstance(tool, BaseTool)],
+        tool_count=len(selected),
+        tools=[tool.name for tool in selected],
     )
-    return AgentbricksMemoryToolkit(tools=tools)
+    return AgentbricksMemoryToolkit(tools=selected)

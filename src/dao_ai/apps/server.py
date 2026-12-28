@@ -374,9 +374,7 @@ def _mount_sessions_routes() -> None:
             if not user_id or not thread_id:
                 return JSONResponse({"ok": False})
             try:
-                await register_session(
-                    store, user_id, thread_id, body.get("title")
-                )
+                await register_session(store, user_id, thread_id, body.get("title"))
                 return JSONResponse({"ok": True})
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to register session", error=str(exc))
@@ -478,6 +476,25 @@ def _mount_a2a_routes() -> None:
 _mount_a2a_routes()
 
 
+def _wrap_in_durable_runtime() -> Any:
+    """Front the AgentServer app with the Agent Bricks DurableAgentServer.
+
+    Runs after every dao-ai route is mounted on the AgentServer app, which the
+    durable server then mounts at ``/``: the durable API answers
+    ``/api/invocations*`` and everything else falls through unchanged.
+    """
+    if not _config.app or _config.app.durable_runtime is None:
+        return app
+
+    from dao_ai.apps.durable import build_durable_app
+    from dao_ai.apps.handlers import _responses_agent
+
+    return build_durable_app(_config, _responses_agent, agent_server.app)
+
+
+app = _wrap_in_durable_runtime()
+
+
 def _parse_server_args() -> tuple[int, int]:
     """Parse ``--port`` / ``--workers`` (matching MLflow AgentServer's flags)."""
     import argparse
@@ -575,6 +592,15 @@ def main() -> None:
     if workers <= 0:
         workers = _auto_workers()
         logger.info("Auto-sized backend workers to {} (container CPUs)", workers)
+    durable = _config.app.durable_runtime if _config.app else None
+    if durable is not None and durable.runtime_store is None and workers > 1:
+        # An in-memory Runtime Store lives in one process: polling or replaying
+        # events on another worker would miss the invocation.
+        logger.warning(
+            "app.durable_runtime has no runtime_store; running 1 worker instead of {}",
+            workers,
+        )
+        workers = 1
     if workers > 1:
         _run_gunicorn_preload(port, workers)
     else:

@@ -7904,14 +7904,37 @@ class A2AToolModel(BaseFunctionModel):
         return [create_a2a_agent_tool(**factory_kwargs)]
 
 
+AgentbricksMemoryToolName: TypeAlias = Literal[
+    "remember", "recall", "forget", "list_memories"
+]
+
+_AGENTBRICKS_STORE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{1,53})[a-z0-9]")
+
+
+def _validate_agentbricks_store_name(value: AnyVariable) -> AnyVariable:
+    """Reject a literal Agent Bricks store name the service would refuse.
+
+    Session and Memory Store names are 3-55 characters of lowercase letters,
+    digits and hyphens, starting and ending with a letter or digit. Variable
+    references (env, secrets, composites) are only checked once resolved.
+    """
+    if isinstance(value, str) and not _AGENTBRICKS_STORE_NAME.fullmatch(value):
+        raise ValueError(
+            f"Invalid Agent Bricks store name {value!r}: use 3-55 lowercase "
+            "letters, digits or hyphens, starting and ending with a letter or "
+            "digit (underscores are not allowed)."
+        )
+    return value
+
+
 class AgentbricksMemoryToolModel(BaseFunctionModel):
     """First-class long-term memory tools backed by Databricks Agents Managed Memory.
 
     Wraps ``databricks_agentkit.langgraph.memory_tools`` (from the
-    ``databricks-agentbricks`` package), which returns two tools — ``remember``
-    and ``recall`` — persisting to the Databricks Agents Managed Memory API.
-    Equivalent to ``type: factory`` pointing at the wrapper, but with typed
-    fields.
+    ``databricks-agentbricks`` package), which returns ``remember``, ``recall``,
+    ``forget`` and ``list_memories`` — persisting to the Databricks Agents
+    Managed Memory API. ``tools`` narrows that set. Equivalent to
+    ``type: factory`` pointing at the wrapper, but with typed fields.
 
     This is distinct from the agent's auto-attached long-term ``store`` tools:
     it is an explicit, config-selected tool the agent calls to persist and
@@ -7940,12 +7963,35 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
             "co-mingling callers' memories."
         ),
     )
+    tools: Optional[list[AgentbricksMemoryToolName]] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Subset of memory tools to bind: remember, recall, forget, "
+            "list_memories. When omitted, every tool the library provides is bound."
+        ),
+    )
+    create_if_missing: bool = Field(
+        default=True,
+        description=(
+            "Create the Memory Store at deploy time when it does not exist. The "
+            "deployed runtime identity is granted WRITE on it either way (when "
+            "app.manage_permissions is true). Ignored when 'store' is omitted."
+        ),
+    )
+
+    @field_validator("store")
+    @classmethod
+    def _validate_store_name(
+        cls, value: Optional[AnyVariable]
+    ) -> Optional[AnyVariable]:
+        return None if value is None else _validate_agentbricks_store_name(value)
 
     def as_tools(self, **kwargs: Any) -> Sequence[RunnableLike]:
         from dao_ai.tools import create_agentbricks_memory_tools
 
         return create_agentbricks_memory_tools(
-            store=self.store, actor=self.actor
+            store=self.store, actor=self.actor, tools=self.tools
         ).get_tools()
 
 
@@ -8582,6 +8628,49 @@ class MemoryStoreModel(IsDatabricksResource, HasFullName):
         return []
 
 
+class MemoryPipelineModel(BaseModel):
+    """Agent Bricks "Dreamer" pipeline distilling a Session Store into a Memory Store.
+
+    The pipeline runs server-side: it reads conversation transcripts from the
+    owning Session Store and writes long-term memory entries to ``memory_store``,
+    which an ``agentbricks_memory`` tool can then ``recall``. dao-ai creates it at
+    deploy time (or reconciles its trigger, model and instructions when one
+    already links the same two stores).
+    """
+
+    model_config = ConfigDict(use_enum_values=True, extra="forbid")
+    memory_store: AnyVariable = Field(
+        description="Memory Store the distilled entries are written to.",
+    )
+    trigger: Literal["always-on", "scheduled", "manual"] = Field(
+        default="always-on",
+        description=(
+            "When the pipeline runs: 'always-on' distills sessions continuously, "
+            "'scheduled' about every 24 hours, 'manual' only when run explicitly."
+        ),
+    )
+    model: Optional[str] = Field(
+        default=None,
+        description="Model serving the distillation. Omit for the service default.",
+    )
+    instructions: Optional[str] = Field(
+        default=None,
+        description=(
+            "Guidance on what to remember (for example 'durable user "
+            "preferences only')."
+        ),
+    )
+    display_name: Optional[str] = Field(
+        default=None,
+        description="Display name for the pipeline.",
+    )
+
+    @field_validator("memory_store")
+    @classmethod
+    def _validate_store_name(cls, value: AnyVariable) -> AnyVariable:
+        return _validate_agentbricks_store_name(value)
+
+
 class SessionStoreModel(BaseModel):
     """Databricks Session Store reference backing a LangGraph checkpointer.
 
@@ -8598,6 +8687,26 @@ class SessionStoreModel(BaseModel):
     name: AnyVariable = Field(
         description="Databricks Session Store name backing the checkpointer.",
     )
+    create_if_missing: bool = Field(
+        default=True,
+        description=(
+            "Create the Session Store at deploy time when it does not exist. The "
+            "deployed runtime identity is granted WRITE on it either way (when "
+            "app.manage_permissions is true)."
+        ),
+    )
+    memory_pipeline: Optional[MemoryPipelineModel] = Field(
+        default=None,
+        description=(
+            "Distill this store's sessions into a Memory Store with a server-side "
+            "Agent Bricks memory pipeline, provisioned at deploy time."
+        ),
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _validate_store_name(cls, value: AnyVariable) -> AnyVariable:
+        return _validate_agentbricks_store_name(value)
 
 
 class CheckpointerModel(BaseModel):
@@ -10637,6 +10746,82 @@ class BackgroundModel(BaseModel):
     )
 
 
+class DurableRuntimeModel(BaseModel):
+    """Serve a Databricks App through the Agent Bricks ``DurableAgentServer``.
+
+    Adds the durable invocation API alongside the standard ``/invocations``
+    route and chat UI: ``POST /api/invocations`` (synchronous, ``stream: true``
+    SSE, or ``background: true`` returning 202), ``GET /api/invocations/{id}``
+    and ``GET /api/invocations/{id}/events?after=<cursor>`` for replay and
+    reconnect. The client-supplied invocation ``id`` is an idempotency key, and
+    invocations sharing a ``session_id`` (dao-ai's ``thread_id``) run in order.
+
+    With a Lakebase ``runtime_store``, requests, events and results survive
+    restarts and redeploys, any replica can serve polling, and stale
+    service-principal work is replayed on another worker when ``recovery`` is on.
+    Recovery is at-least-once: the original request is replayed, so tools with
+    side effects should be idempotent, and with a persistent checkpointer the
+    interrupted user turn can appear twice in the thread history.
+    On-behalf-of-user requests are never recovered: the user's token is held only
+    in memory for the first attempt (``MCP_USER_AUTH_RECOVERY_UNSUPPORTED``).
+
+    Without ``runtime_store`` the runtime keeps state in process memory (lost on
+    restart) and the App runs a single worker, so polling reaches the worker that
+    holds the invocation. Use that only for development.
+
+    Databricks Apps only; Model Serving keeps the standard serving contract.
+    """
+
+    model_config = ConfigDict(use_enum_values=True, extra="forbid")
+    runtime_store: Optional[DatabaseModel] = Field(
+        default=None,
+        description=(
+            "Lakebase autoscaling database holding runtime state (requests, "
+            "heartbeats, events, results). Declare it under resources.databases so "
+            "the App gets a postgres resource. Omit for an in-memory store "
+            "(development only)."
+        ),
+    )
+    schema_name: str = Field(
+        default="agentbricks_runtime",
+        pattern=r"^[a-z_][a-z0-9_]{0,62}$",
+        description="Postgres schema the runtime tables are created in.",
+    )
+    recovery: bool = Field(
+        default=True,
+        description=(
+            "Replay interrupted service-principal invocations on another worker. "
+            "Only effective with a runtime_store; on-behalf-of-user work is never "
+            "recovered."
+        ),
+    )
+    allowed_origins: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact browser origins (for example https://chat.example.com) allowed "
+            "to call the durable API cross-origin. Empty disables CORS."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_runtime_store(self) -> Self:
+        if self.runtime_store is None:
+            return self
+        if not self.runtime_store.is_lakebase:
+            raise ValueError(
+                "durable_runtime.runtime_store must be a Lakebase database "
+                "(set 'project'); a standard PostgreSQL host is not supported by "
+                "the Agent Bricks runtime."
+            )
+        if self.runtime_store.on_behalf_of_user:
+            raise ValueError(
+                "durable_runtime.runtime_store cannot use on_behalf_of_user: the "
+                "runtime connects at startup and from background workers, where "
+                "no user is present."
+            )
+        return self
+
+
 class A2ATaskStoreModel(BaseModel):
     """A2A protocol task persistence configuration.
 
@@ -10795,13 +10980,11 @@ class A2AModel(BaseModel):
         from dao_ai._extras import require_extra
 
         require_extra("a2a", feature="A2A security schemes")
-        from a2a.types import SecurityScheme
-        from pydantic import TypeAdapter
+        from dao_ai.apps.a2a.security import normalize_security_scheme
 
-        # TypeAdapter validates both raw dicts and already-constructed
-        # SecurityScheme instances against the discriminated union.
-        adapter: TypeAdapter = TypeAdapter(SecurityScheme)
-        return {key: adapter.validate_python(scheme) for key, scheme in value.items()}
+        return {
+            key: normalize_security_scheme(scheme) for key, scheme in value.items()
+        }
 
     default_input_modes: list[str] = Field(
         default_factory=lambda: ["text/plain", "application/json"],
@@ -10841,10 +11024,9 @@ class A2AModel(BaseModel):
     )
     state_transition_history: Optional[bool] = Field(
         default=None,
-        description="Advertise task state-transition history retention on the Agent Card "
-        "capabilities object. None (default) auto-derives: True iff the app has a "
-        "configured A2A task store backed by a database OR an orchestration checkpointer "
-        "that persists task state across requests. Set explicitly to override.",
+        description="Deprecated: A2A protocol 1.0 Agent Card capabilities have no "
+        "state-transition-history field, so this setting is ignored (a warning is "
+        "logged when set). Kept so existing configs still validate.",
     )
     provider: Optional[ProviderModel] = Field(
         default=None,
@@ -11185,6 +11367,13 @@ class AppModel(BaseModel):
         "persisted in the referenced Lakebase database. In Databricks Apps, strict "
         "Responses API routes (/v1/responses, /v1/responses/{id}, /v1/responses/{id}/cancel) "
         "are additionally exposed. See examples/18_background_agents/.",
+    )
+    durable_runtime: Optional[DurableRuntimeModel] = Field(
+        default=None,
+        description="Serve the App through the Agent Bricks DurableAgentServer: "
+        "idempotent /api/invocations with streaming, background runs, event replay "
+        "and crash recovery, alongside the standard /invocations route and chat UI. "
+        "Databricks Apps only.",
     )
     a2a: A2AModel = Field(
         default_factory=A2AModel,

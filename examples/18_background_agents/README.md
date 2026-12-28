@@ -32,6 +32,14 @@ dao-ai agent up -c examples/18_background_agents/background_research.yaml --mode
 dao-ai agent up -c examples/18_background_agents/background_research.yaml --mode model_serving
 ```
 
+## Durable runtime (Agent Bricks)
+
+[`durable_runtime.yaml`](./durable_runtime.yaml) serves the App through the
+Agent Bricks `DurableAgentServer` instead: idempotent `POST /api/invocations`
+(sync, streaming, or background), status polling, event replay after
+reconnects, and crash recovery backed by a Lakebase runtime store. Apps only.
+See [Agent Bricks](../../docs/agent_bricks.md#durable-runtime).
+
 ## How It Works
 
 1. The `app.background` block turns on background execution and points at a
