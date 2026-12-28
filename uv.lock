@@ -851,7 +851,7 @@ wheels = [
 
 [[package]]
 name = "dao-ai"
-version = "0.2.23+dev1798464266"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "argcomplete" },
