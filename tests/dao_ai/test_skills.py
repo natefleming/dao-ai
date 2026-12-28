@@ -6,6 +6,7 @@ Run with:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -517,8 +518,14 @@ class TestResolveSkillSourceDir:
         assert resolve_skill_source_dir("skills", (decoy, real)) == (real / "skills")
 
     def test_falls_back_to_first_existing_when_none_hold_skills(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Resolution also scans CWD and every sys.path entry and prefers any
+        # anchor whose skills/ holds a skill, so isolate them: under xdist the
+        # worker's CWD or sys.path can carry a real skills/ (order-dependent flake).
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("DAO_AI_PROJECT_ROOT", raising=False)
+        monkeypatch.setattr(sys, "path", [])
         first = tmp_path / "first"
         (first / "skills").mkdir(parents=True)
         second = tmp_path / "second"
