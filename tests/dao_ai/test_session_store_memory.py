@@ -707,3 +707,161 @@ class TestMemoryPipelines:
 
         api = _FakeApiClient([], fail=True)
         ensure_memory_pipeline(types.SimpleNamespace(api_client=api), _spec())  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Transcript mirroring (readable items so memory pipelines can distill)
+# ---------------------------------------------------------------------------
+
+
+class _FakeSession:
+    def __init__(self, existing: list | None = None, fail: bool = False) -> None:
+        self.items: list = list(existing or [])
+        self.fail = fail
+
+    def list_items(self):
+        return [types.SimpleNamespace(data=d) for d in self.items]
+
+    def append_items(self, items):
+        if self.fail:
+            raise RuntimeError("store down")
+        self.items.extend(items)
+
+
+@pytest.fixture
+def mirror_store(monkeypatch: pytest.MonkeyPatch):
+    sessions: dict[str, _FakeSession] = {}
+
+    class FakeStore:
+        def get(self, session_id: str) -> _FakeSession:
+            return sessions.setdefault(session_id, _FakeSession())
+
+    class FakeClient:
+        def __init__(self, *a, **k) -> None:
+            self.session_stores = types.SimpleNamespace(get=lambda name: FakeStore())
+
+    pkg = types.ModuleType("databricks_agentkit")
+    pkg.AgentKitClient = FakeClient
+    monkeypatch.setitem(sys.modules, "databricks_agentkit", pkg)
+    return sessions
+
+
+def _ckpt(*messages):
+    return {"channel_values": {"messages": list(messages)}}
+
+
+class TestTranscriptMirror:
+    def test_mirrors_user_and_assistant_text_once(self, mirror_store) -> None:
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        m = TranscriptMirror("sess-store")
+        cfg = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+        human = HumanMessage(content="I manage paint", id="h1")
+        tool_call = AIMessage(
+            content="",
+            id="a0",
+            tool_calls=[{"name": "remember", "args": {}, "id": "c1"}],
+        )
+        tool = ToolMessage(content="Remembered", tool_call_id="c1", id="tm1")
+        answer = AIMessage(content=[{"type": "text", "text": "Noted!"}], id="a1")
+        m.mirror(cfg, _ckpt(human))
+        m.mirror(cfg, _ckpt(human, tool_call, tool, answer))  # re-sent human deduped
+        assert mirror_store["t1"].items == [
+            {
+                "type": "message",
+                "role": "user",
+                "content": "I manage paint",
+                "message_id": "h1",
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "Noted!",
+                "message_id": "a1",
+            },
+        ]
+
+    def test_seeds_dedupe_from_existing_items(self, mirror_store) -> None:
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        mirror_store["t2"] = _FakeSession(
+            [
+                {"type": "message", "role": "user", "content": "x", "message_id": "h1"},
+                {"event_type": "checkpoint"},
+            ]
+        )
+        m = TranscriptMirror("sess-store")
+        m.mirror(
+            {"configurable": {"thread_id": "t2"}},
+            _ckpt(HumanMessage(content="x", id="h1")),
+        )
+        assert len(mirror_store["t2"].items) == 2  # nothing re-appended
+
+    def test_namespaced_checkpoints_are_skipped(self, mirror_store) -> None:
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        TranscriptMirror("sess-store").mirror(
+            {"configurable": {"thread_id": "t3", "checkpoint_ns": "agent:1"}},
+            _ckpt(HumanMessage(content="hi", id="h1")),
+        )
+        assert "t3" not in mirror_store
+
+    def test_failure_is_non_fatal(self, mirror_store) -> None:
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        mirror_store["t4"] = _FakeSession(fail=True)
+        TranscriptMirror("sess-store").mirror(
+            {"configurable": {"thread_id": "t4"}},
+            _ckpt(HumanMessage(content="hi", id="h1")),
+        )
+
+    def test_saver_mirrors_after_async_put(self, mirror_store) -> None:
+        import asyncio
+
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror, _SessionScopedSaver
+
+        class Inner:
+            serde = None
+
+            async def aput(self, config, checkpoint, metadata, new_versions):
+                return config
+
+        saver = _SessionScopedSaver(Inner(), mirror=TranscriptMirror("sess-store"))
+        asyncio.run(
+            saver.aput(
+                {"configurable": {"thread_id": "t5"}},
+                _ckpt(HumanMessage(content="hello", id="h1")),
+                {},
+                {},
+            )
+        )
+        assert mirror_store["t5"].items[0]["content"] == "hello"
+
+    def test_manager_mirrors_only_with_a_pipeline(self, stub_agentkit) -> None:
+        from dao_ai.memory.session_store import SessionStoreCheckpointerManager
+
+        plain = SessionStoreCheckpointerManager(
+            CheckpointerModel(
+                name="c", session_store=SessionStoreModel(name="plain-store")
+            )
+        ).checkpointer()
+        piped = SessionStoreCheckpointerManager(
+            CheckpointerModel(
+                name="c",
+                session_store=SessionStoreModel(
+                    name="piped-store", memory_pipeline={"memory_store": "mem-store"}
+                ),
+            )
+        ).checkpointer()
+        assert plain._mirror is None
+        assert piped._mirror is not None

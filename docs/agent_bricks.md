@@ -61,7 +61,11 @@ session_store:
 
 A server-side Agent Bricks ("Dreamer") pipeline distills the Session Store's
 conversations into the Memory Store, so `recall` finds facts the user never
-explicitly asked the agent to remember. At deploy dao-ai creates the pipeline,
+explicitly asked the agent to remember. The LangGraph checkpointer stores opaque
+checkpoint data that pipelines cannot read, so when a store has a
+`memory_pipeline` dao-ai also appends each turn's user and assistant text to the
+session as plain message items (tool calls and results are not copied). At
+deploy dao-ai creates the pipeline,
 or reconciles the trigger, model and instructions of the pipeline that already
 links the two stores. Fields left unset are not changed on the server.
 
@@ -121,8 +125,10 @@ is added alongside them:
 - **Sessions.** `session_id` is the dao-ai `thread_id`. Invocations sharing it run
   in order.
 - **Schema.** Runtime tables live in `schema_name`, by default
-  `agentbricks_runtime_<app name>`. A Postgres schema belongs to the identity
-  that created it, so apps sharing a database each need their own.
+  `agentbricks_runtime_<app name>`. A Postgres schema and its tables belong to
+  the identity that created them, so apps sharing a database each need their
+  own, and changing the identity the runtime connects as (for example adding
+  service-principal credentials to `runtime_store`) needs a new `schema_name`.
 - **Durability.** With `runtime_store`, results and events survive restarts and
   redeploys, and any replica can serve polling and replay. Without it, state is
   kept in process memory and the App runs a single worker.

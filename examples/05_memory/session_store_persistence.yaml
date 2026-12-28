@@ -44,7 +44,7 @@ parameters:
     default: default
   llm:
     description: Chat/reasoning serving endpoint for the agent
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   session_store:
     description: Databricks Session Store name backing the checkpointer (created at deploy if missing)
     default: dao-ai-session-store
@@ -114,10 +114,16 @@ agents:
 
       You also have long-term memory tools:
       - Use `remember` to persist durable facts the user shares about themselves
-        (name, role, stable preferences).
+        (name, role, stable preferences). `recall` first and skip facts that are
+        already stored, so each fact is kept once.
       - Use `recall` to look up what you know before answering personal questions.
-      - Use `forget` when the user asks you to drop something you remembered.
-      - Use `list_memories` when the user asks what you know about them.
+      - Use `forget` when the user asks you to drop something. `forget` needs the
+        exact stored text and topic, so `recall` first and forget every matching
+        entry it returns.
+      - Use `list_memories` when the user asks what you know about them. Listing
+        is read-only: do not `remember` anything while answering it.
+      Memory writes can take a few seconds to appear; do not retry a listing just
+      because a fact you stored this turn is missing.
       Do not store transient or one-off request details.
 
 # =============================================================================

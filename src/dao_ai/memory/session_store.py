@@ -27,9 +27,12 @@ still resolve the same session regardless.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any, Optional
 
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
@@ -42,6 +45,113 @@ from loguru import logger
 
 from dao_ai.config import CheckpointerModel, value_of
 from dao_ai.memory.base import CheckpointManagerBase
+
+TRANSCRIPT_ITEM_TYPE = "message"
+
+
+def _message_text(message: BaseMessage) -> str:
+    """Plain text of a message, ignoring non-text content blocks."""
+    content: Any = message.content
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content or []:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(str(block.get("text") or ""))
+    return "".join(parts)
+
+
+class TranscriptMirror:
+    """Append a readable transcript to each Session Store session.
+
+    The LangGraph saver stores opaque, msgpack-encoded checkpoint items, which
+    Agent Bricks memory pipelines cannot read. When a pipeline distills a store,
+    the mirror also writes each conversation turn as plain ``{"type": "message",
+    "role", "content"}`` items into the same session. The saver ignores items it
+    did not write, so checkpointing is unaffected.
+
+    Only human and assistant text is mirrored (no tool calls or results), once
+    per message id. Failures are logged and never interrupt checkpointing.
+    """
+
+    def __init__(self, store_name: str) -> None:
+        self._store_name = store_name
+        self._store: Any = None
+        self._sessions: dict[str, Any] = {}
+        self._mirrored: dict[str, set[str]] = {}
+        self._lock = threading.Lock()
+
+    def _session(self, session_id: str) -> Any:
+        session = self._sessions.get(session_id)
+        if session is None:
+            if self._store is None:
+                from databricks_agentkit import AgentKitClient
+
+                self._store = AgentKitClient().session_stores.get(self._store_name)
+            session = self._store.get(session_id)
+            # Seed from items already mirrored (by this or an earlier process).
+            self._mirrored[session_id] = {
+                str(item.data.get("message_id"))
+                for item in session.list_items()
+                if isinstance(item.data, dict)
+                and item.data.get("type") == TRANSCRIPT_ITEM_TYPE
+                and item.data.get("message_id")
+            }
+            self._sessions[session_id] = session
+        return session
+
+    def mirror(self, config: RunnableConfig, checkpoint: Checkpoint) -> None:
+        configurable: dict[str, Any] = config.get("configurable") or {}
+        # Subgraph checkpoints live in their own (namespaced) sessions; the
+        # root namespace carries the whole conversation.
+        if configurable.get("checkpoint_ns"):
+            return
+        thread_id: Any = configurable.get("thread_id")
+        if not thread_id:
+            return
+        messages: Any = (checkpoint.get("channel_values") or {}).get("messages") or []
+        try:
+            with self._lock:
+                session = self._session(str(thread_id))
+                seen: set[str] = self._mirrored[str(thread_id)]
+                items: list[dict[str, str]] = []
+                for message in messages:
+                    if not isinstance(message, (HumanMessage, AIMessage)):
+                        continue
+                    if not message.id or message.id in seen:
+                        continue
+                    text: str = _message_text(message).strip()
+                    if not text:
+                        continue  # tool-call-only assistant steps
+                    role: str = (
+                        "user" if isinstance(message, HumanMessage) else "assistant"
+                    )
+                    items.append(
+                        {
+                            "type": TRANSCRIPT_ITEM_TYPE,
+                            "role": role,
+                            "content": text,
+                            "message_id": message.id,
+                        }
+                    )
+                if not items:
+                    return
+                session.append_items(items=items)
+                seen.update(item["message_id"] for item in items)
+            logger.debug(
+                "Mirrored transcript to Session Store",
+                session_id=thread_id,
+                items=len(items),
+            )
+        except Exception as exc:  # noqa: BLE001 - never break checkpointing
+            logger.warning(
+                "Could not mirror transcript to Session Store; memory pipelines "
+                "will not see this turn",
+                session_id=thread_id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
 
 def _scope_config(config: Optional[RunnableConfig]) -> Optional[RunnableConfig]:
@@ -78,9 +188,12 @@ class _SessionScopedSaver(BaseCheckpointSaver):
     the wrapped saver.
     """
 
-    def __init__(self, inner: BaseCheckpointSaver) -> None:
+    def __init__(
+        self, inner: BaseCheckpointSaver, mirror: TranscriptMirror | None = None
+    ) -> None:
         super().__init__(serde=inner.serde)
         self._inner = inner
+        self._mirror = mirror
 
     def __getattr__(self, name: str) -> Any:
         # Only reached for attributes not found on the wrapper itself. Guard the
@@ -136,9 +249,12 @@ class _SessionScopedSaver(BaseCheckpointSaver):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        return self._inner.put(
+        result = self._inner.put(
             _scope_config(config), checkpoint, metadata, new_versions
         )
+        if self._mirror is not None:
+            self._mirror.mirror(config, checkpoint)
+        return result
 
     async def aput(
         self,
@@ -147,9 +263,13 @@ class _SessionScopedSaver(BaseCheckpointSaver):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        return await self._inner.aput(
+        result = await self._inner.aput(
             _scope_config(config), checkpoint, metadata, new_versions
         )
+        if self._mirror is not None:
+            # The Session Store client is synchronous; keep it off the loop.
+            await asyncio.to_thread(self._mirror.mirror, config, checkpoint)
+        return result
 
     def put_writes(
         self,
@@ -214,8 +334,16 @@ class SessionStoreCheckpointerManager(CheckpointManagerBase):
             DatabricksSessionStoreSaver,
         )
 
+        # Memory pipelines can only distill readable transcripts, so mirror one
+        # when this store feeds a pipeline.
+        mirror: TranscriptMirror | None = (
+            TranscriptMirror(session_store_name)
+            if session_store.memory_pipeline is not None
+            else None
+        )
         self._checkpointer = _SessionScopedSaver(
-            DatabricksSessionStoreSaver(session_store_name=session_store_name)
+            DatabricksSessionStoreSaver(session_store_name=session_store_name),
+            mirror=mirror,
         )
         logger.debug(
             "Session Store checkpointer created",
