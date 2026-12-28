@@ -485,6 +485,21 @@ class TestProvisionAgentbricksStores:
         assert sessions.created == []
         assert grants == []
 
+    def test_create_race_already_exists_still_grants(
+        self, fake_client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sessions, _, grants = fake_client
+        real_create = sessions.create
+
+        def racing_create(name=None, display_name=None):
+            real_create(name=name, display_name=display_name)  # the other deploy wins
+            raise _FakeError("ALREADY_EXISTS")
+
+        monkeypatch.setattr(sessions, "create", racing_create)
+        agentbricks, holder = self._refs(session={"name": "raced-store"})
+        agentbricks.provision_agentbricks_stores(object(), "sp", holder)  # type: ignore[arg-type]
+        assert grants == [("raced-store", "sp", "WRITE")]
+
     def test_grant_failure_is_non_fatal(self, fake_client) -> None:
         sessions, _, grants = fake_client
         sessions.fail_grant = True

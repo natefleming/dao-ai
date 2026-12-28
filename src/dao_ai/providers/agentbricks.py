@@ -77,7 +77,7 @@ def collect_memory_pipelines(config: AppConfig) -> list[MemoryPipelineSpec]:
             if id(obj) in seen:
                 return
             seen.add(id(obj))
-            for field_name in type(obj).model_fields:
+            for field_name in getattr(type(obj), "model_fields", {}):
                 _walk(getattr(obj, field_name, None))
         elif isinstance(obj, dict):
             for value in obj.values():
@@ -133,7 +133,7 @@ def collect_agentbricks_stores(config: AppConfig) -> list[AgentbricksStoreRef]:
             if id(obj) in seen:
                 return
             seen.add(id(obj))
-            for field_name in type(obj).model_fields:
+            for field_name in getattr(type(obj), "model_fields", {}):
                 _walk(getattr(obj, field_name, None))
         elif isinstance(obj, dict):
             for value in obj.values():
@@ -181,6 +181,12 @@ def _ensure_store(stores: Any, ref: AgentbricksStoreRef) -> Any | None:
         else:
             store = stores.create(display_name=ref.name)
     except Exception as exc:  # noqa: BLE001 - best-effort provisioning
+        if getattr(exc, "error_code", None) == "ALREADY_EXISTS":
+            # A concurrent deploy created it between our lookup and create.
+            try:
+                return stores.get(ref.name)
+            except Exception:  # noqa: BLE001 - fall through to the warning
+                pass
         logger.warning(
             "Failed to create Agent Bricks store; create it manually",
             kind=ref.kind,
