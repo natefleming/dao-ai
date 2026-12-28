@@ -10,7 +10,9 @@ that exercises the full capability surface.
   required). Foundation Model API only.
 * [`client.py`](client.py) — End-to-end A2A client that fetches the Agent
   Card, calls `message/send`, streams `message/stream`, and demonstrates
-  the HITL `input-required` flow.
+  the HITL `input-required` flow. It speaks the A2A 0.3 JSON-RPC wire format
+  (no `A2A-Version` header), which dao-ai serves alongside protocol 1.0 on
+  the same endpoint; 1.0 clients send `A2A-Version: 1.0`.
 
 ## Deploy
 

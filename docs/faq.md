@@ -311,7 +311,7 @@ The flag is accepted by any Databricks resource — most commonly LLMs (`resourc
 resources:
   models:
     default_llm:
-      name: databricks-claude-sonnet-4-5
+      name: databricks-claude-sonnet-5
       on_behalf_of_user: true          # forward caller identity to the LLM endpoint
 
   apps:
@@ -390,9 +390,8 @@ Set `use_ai_gateway: true` on an LLM resource. dao-ai will route the model throu
 resources:
   models:
     default_llm:
-      name: databricks-claude-sonnet-4-5
+      name: databricks-claude-sonnet-5
       use_ai_gateway: true            # route through AI Gateway
-      temperature: 0.1
       max_tokens: 2048
 ```
 

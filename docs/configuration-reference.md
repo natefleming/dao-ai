@@ -241,8 +241,16 @@ tools:
       endpoint: string | *model # Endpoint name (sugar) or InferenceEndpointModel
       # type: app + type: serving_endpoint — OpenAI wire-shape selector
       api: responses | completions | null   # null (default) = lazy discovery
-      # type: a2a — call an external A2A agent (Google A2A v0.3)
+      # type: a2a — call an external A2A agent (A2A protocol 1.0; 0.3 agents supported)
       auth: forwarded_user_token | databricks_app_sp | string  # see a2a docs
+      # type: agentbricks_memory — long-term memory (Agent Bricks Managed Memory)
+      store: string             # Memory Store name (3-55 chars: lowercase, digits, hyphens)
+      actor: string             # Optional: one shared partition; omit for per-user memory
+      tools: [remember, recall, forget, list_memories]  # Optional subset (default: all)
+      create_if_missing: bool   # Create the store at deploy (default: true)
+      # Two tool configs that produce the same runtime tool name (e.g. two
+      # variants of one function) are exposed under their config names, so
+      # their human_in_the_loop / audit settings stay separate.
       human_in_the_loop:        # Optional approval gate
         review_prompt: string
         allowed_decisions: [approve, edit, reject]
@@ -326,6 +334,14 @@ memory: &memory
     database: *postgres_db      # For postgres
     schema: *my_schema           # For lakebase
     table_name: string           # For lakebase
+    session_store:               # Agent Bricks Session Store (instead of database)
+      name: string               # 3-55 chars: lowercase, digits, hyphens
+      create_if_missing: bool    # Create at deploy (default: true)
+      memory_pipeline:           # Optional: distill sessions into a Memory Store
+        memory_store: string
+        trigger: always-on | scheduled | manual   # default: always-on
+        model: string            # Optional; service default otherwise
+        instructions: string     # Optional guidance on what to remember
   store:
     name: string
     type: memory | postgres | lakebase
@@ -349,8 +365,8 @@ app:
   description: string
   log_level: DEBUG | INFO | WARNING | ERROR
   
-  registered_model:
-    schema: *my_schema
+  registered_model:             # Required for Model Serving
+    schema: *my_schema          # Required: Model Serving needs catalog.schema.model
     name: string
   
   endpoint_name: string
@@ -496,6 +512,14 @@ app:
     poll_interval_seconds: float                 # default: 1.0
     responses_table_name: string                 # default: dao_ai_responses
     messages_table_name: string                  # default: dao_ai_response_messages
+
+  # Opt-in Agent Bricks DurableAgentServer (Apps only): /api/invocations with
+  # idempotent ids, streaming, background runs, event replay and recovery
+  durable_runtime:
+    runtime_store: *lakebase_db                  # Lakebase; omit for in-memory (dev only)
+    schema_name: string                          # default: agentbricks_runtime_<app name>
+    recovery: bool                               # default: true
+    allowed_origins: [string]                    # CORS allowlist (default: none)
 
 # Offline evaluation (MLflow GenAI scorers)
 evaluation:
@@ -649,7 +673,7 @@ resources:
       name: databricks-claude-opus-4-6
       use_ai_gateway: true
       fallbacks:
-      - databricks-claude-sonnet-4   # legacy Model Serving fallback
+      - databricks-claude-sonnet-5   # Model Serving fallback
 ```
 
 ### UC-securable model names (`resources.models.<name>.schema`)
@@ -1330,7 +1354,7 @@ dao-ai exposes three first-class function types for calling another agent as a t
 |---|---|---|---|
 | `app` | Databricks App | OpenAI Responses | `GET <app_url>/agent/info` → reads `agent_api` |
 | `serving_endpoint` | Model Serving endpoint (FMAPI or UC ResponsesAgent) | OpenAI Chat Completions | `WorkspaceClient.serving_endpoints.get(name).task` → maps `agent/v1/responses` to `responses`, `llm/v1/chat` to `completions` |
-| `a2a` | External A2A agent (Vertex, Crew.ai, ADK, Databricks App with A2A) | Google A2A v0.3 | n/a |
+| `a2a` | External A2A agent (Vertex, Crew.ai, ADK, Databricks App with A2A) | A2A 1.0 (0.3 agents supported) | n/a |
 
 ### `type: app` — call a Databricks App
 
@@ -1366,7 +1390,7 @@ tools:
     name: ask_sonnet
     function:
       type: serving_endpoint
-      endpoint: databricks-claude-sonnet-4
+      endpoint: databricks-claude-sonnet-5
 
   # UC-registered ResponsesAgent — discovery maps agent/v1/responses → responses
   query_hardware_store:
@@ -1381,7 +1405,7 @@ tools:
     function:
       type: serving_endpoint
       endpoint:
-        name: databricks-claude-sonnet-4
+        name: databricks-claude-opus-4-6   # accepts temperature (Claude 5 models reject it)
         temperature: 0.9
         max_tokens: 1024
       api: completions   # explicit — skips discovery

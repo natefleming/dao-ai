@@ -5,7 +5,7 @@ agents can discover and call it. On every Databricks Apps deployment the app
 automatically mounts:
 
 - `GET  /.well-known/agent-card.json` — the A2A **Agent Card** (capabilities + auth schemes)
-- `POST /a2a` — A2A JSON-RPC 2.0 (`message/send`, `tasks/*`)
+- `POST /a2a` — A2A JSON-RPC 2.0: protocol 1.0 (`SendMessage`, `GetTask`, …) and 0.3 (`message/send`, `tasks/*`) on the same endpoint
 - `POST /invocations` — MLflow Responses / chat-completions
 
 A2A is enabled by default on Apps deployments; set `a2a.enabled: false` to opt out.
