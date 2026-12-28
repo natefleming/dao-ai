@@ -426,6 +426,38 @@ class TestSharedFunctionToolNames:
             "reject",
         ]
 
+    def test_audit_receipts_follow_the_disambiguated_name(self, monkeypatch) -> None:
+        """Regression (found by reading the receipts table live): receipts keyed
+        on the raw factory name, so after disambiguation the audited tool's
+        approvals wrote no receipt."""
+        from dao_ai.audit import manager
+        from dao_ai.config import ToolModel
+        from dao_ai.middleware.audit_receipt import (
+            create_audit_middleware_from_tool_models,
+        )
+        from dao_ai.tools import create_tools
+
+        monkeypatch.setattr(
+            manager.AuditSinkManager, "for_config", lambda config: object()
+        )
+        audited, hitl_only = self._models()
+        audited = ToolModel.model_validate(
+            {
+                **audited.model_dump(by_alias=True, exclude_none=True),
+                "function": {
+                    **audited.function.model_dump(by_alias=True, exclude_none=True),
+                    "audit": {
+                        "database": {"name": "db", "project": "audit-proj"},
+                        "table": "audit_receipts",
+                    },
+                },
+            }
+        )
+        create_tools([audited, hitl_only])
+        middleware = create_audit_middleware_from_tool_models([audited, hitl_only])
+        assert middleware is not None
+        assert list(middleware.audited_tools) == ["say_hello_audited"]
+
     def test_non_colliding_tool_keeps_its_runtime_name(self) -> None:
         from dao_ai.tools import create_tools
 

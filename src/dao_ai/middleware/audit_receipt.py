@@ -622,6 +622,7 @@ def create_audit_middleware_from_tool_models(
     naming.
     """
     from dao_ai.config import BaseFunctionModel
+    from dao_ai.tools import resolve_tool_names
 
     audited: dict[str, "AuditModel"] = {}
 
@@ -632,9 +633,11 @@ def create_audit_middleware_from_tool_models(
         audit_config: Optional["AuditModel"] = function.audit
         if audit_config is None:
             continue
-        for func_tool in function.as_tools():
-            tool_name: Optional[str] = getattr(func_tool, "name", None)
-            if isinstance(tool_name, str) and tool_name:
+        # The shared resolver returns the names the agent actually runs (the
+        # build registry, including names disambiguated by create_tools), so
+        # receipts key on the same names the HITL middleware interrupts on.
+        for tool_name in resolve_tool_names(tool_model):
+            if tool_name:
                 audited[tool_name] = audit_config
                 logger.trace(
                     "Tool configured for audit",
