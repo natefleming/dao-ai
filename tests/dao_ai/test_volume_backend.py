@@ -113,13 +113,48 @@ class TestConstructor:
 
 
 # ------------------------------------------------------------------
-# ls_info tests
+# protocol conformance
 # ------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestLsInfo:
-    """Tests for ls_info."""
+class TestProtocolConformance:
+    """deepagents dispatches to the protocol names, not to dao-ai's old ones.
+
+    The 0.7 base class raises NotImplementedError for any method a subclass
+    does not override, so a missing override fails only when the agent calls
+    the tool. These checks fail at test time instead.
+    """
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "ls",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "glob",
+            "upload_files",
+            "download_files",
+        ],
+    )
+    def test_overrides_protocol_method(self, method: str) -> None:
+        from deepagents.backends.protocol import BackendProtocol
+
+        assert getattr(DatabricksVolumeBackend, method) is not getattr(
+            BackendProtocol, method
+        )
+
+
+# ------------------------------------------------------------------
+# ls tests
+# ------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestLs:
+    """Tests for ls."""
 
     def test_ls_root(
         self,
@@ -131,14 +166,16 @@ class TestLsInfo:
             _DirectoryEntry(name="data", is_directory=True, file_size=0),
             _DirectoryEntry(name="readme.md", is_directory=False, file_size=42),
         ]
-        result = backend.ls_info("/")
-        assert len(result) == 2
+        result = backend.ls("/")
+        assert result.error is None
+        assert result.entries is not None
+        assert len(result.entries) == 2
         # Sorted by path
-        assert result[0]["path"] == "/data/"
-        assert result[0]["is_dir"] is True
-        assert result[1]["path"] == "/readme.md"
-        assert result[1]["is_dir"] is False
-        assert result[1]["size"] == 42
+        assert result.entries[0]["path"] == "/data/"
+        assert result.entries[0]["is_dir"] is True
+        assert result.entries[1]["path"] == "/readme.md"
+        assert result.entries[1]["is_dir"] is False
+        assert result.entries[1]["size"] == 42
 
     def test_ls_subdirectory(
         self,
@@ -149,19 +186,22 @@ class TestLsInfo:
         mock_ws.files.list_directory_contents.return_value = [
             _DirectoryEntry(name="file.txt", is_directory=False, file_size=10),
         ]
-        result = backend.ls_info("/data")
-        assert len(result) == 1
-        assert result[0]["path"] == "/data/file.txt"
+        result = backend.ls("/data")
+        assert result.entries is not None
+        assert len(result.entries) == 1
+        assert result.entries[0]["path"] == "/data/file.txt"
 
-    def test_ls_error_returns_empty(
+    def test_ls_error_is_reported(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test that errors return empty list."""
+        """A listing failure is an error, not an empty directory."""
         mock_ws.files.list_directory_contents.side_effect = Exception("Not found")
-        result = backend.ls_info("/nonexistent")
-        assert result == []
+        result = backend.ls("/nonexistent")
+        assert result.entries is None
+        assert result.error is not None
+        assert "Cannot list '/nonexistent'" in result.error
 
 
 # ------------------------------------------------------------------
@@ -171,31 +211,44 @@ class TestLsInfo:
 
 @pytest.mark.unit
 class TestRead:
-    """Tests for read."""
+    """Tests for read.
+
+    read returns raw window content plus pagination metadata. Line numbering
+    is applied by the filesystem middleware, not by the backend.
+    """
 
     def test_read_file(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test reading a file returns numbered content."""
+        """Test reading a file returns the raw content with window metadata."""
         mock_ws.files.download.return_value = _make_download("line1\nline2\nline3")
         result = backend.read("/data/file.txt")
-        assert "1\tline1" in result
-        assert "2\tline2" in result
-        assert "3\tline3" in result
+        assert result.error is None
+        assert result.file_data is not None
+        assert result.file_data["content"] == "line1\nline2\nline3"
+        assert result.file_data["encoding"] == "utf-8"
+        assert result.start_line == 1
+        assert result.end_line == 3
+        assert result.total_lines == 3
+        assert result.next_offset is None
 
     def test_read_with_offset(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test reading with offset skips lines."""
+        """Test reading with offset and limit returns only that window."""
         mock_ws.files.download.return_value = _make_download("line1\nline2\nline3")
         result = backend.read("/file.txt", offset=1, limit=1)
-        assert "line1" not in result
-        assert "2\tline2" in result
-        assert "line3" not in result
+        assert result.error is None
+        assert result.file_data is not None
+        assert result.file_data["content"] == "line2\n"
+        assert result.start_line == 2
+        assert result.end_line == 2
+        assert result.total_lines == 3
+        assert result.next_offset == 2
 
     def test_read_offset_exceeds_length(
         self,
@@ -205,19 +258,35 @@ class TestRead:
         """Test that offset beyond file length returns error."""
         mock_ws.files.download.return_value = _make_download("line1\nline2")
         result = backend.read("/file.txt", offset=100)
-        assert "Error" in result
-        assert "exceeds file length" in result
+        assert result.file_data is None
+        assert result.error is not None
+        assert "exceeds file length" in result.error
 
     def test_read_not_found(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test reading missing file returns error string."""
+        """Test reading missing file returns error."""
         mock_ws.files.download.side_effect = Exception("Not found")
         result = backend.read("/missing.txt")
-        assert "Error" in result
-        assert "not found" in result
+        assert result.file_data is None
+        assert result.error is not None
+        assert "not found" in result.error
+
+    def test_read_non_utf8_is_an_error(
+        self,
+        backend: DatabricksVolumeBackend,
+        mock_ws: MagicMock,
+    ) -> None:
+        """Binary content is reported as unreadable text, not as missing."""
+        mock_ws.files.download.return_value = _DownloadResponse(
+            contents=io.BytesIO(b"\xff\xfe\x00binary")
+        )
+        result = backend.read("/image.bin")
+        assert result.file_data is None
+        assert result.error is not None
+        assert "not UTF-8 text" in result.error
 
 
 # ------------------------------------------------------------------
@@ -227,7 +296,11 @@ class TestRead:
 
 @pytest.mark.unit
 class TestWrite:
-    """Tests for write."""
+    """Tests for write.
+
+    deepagents 0.7 writes create-or-replace, and the write_file tool tells the
+    model that an existing file is replaced.
+    """
 
     def test_write_new_file(
         self,
@@ -235,24 +308,36 @@ class TestWrite:
         mock_ws: MagicMock,
     ) -> None:
         """Test writing a new file succeeds."""
-        mock_ws.files.get_metadata.side_effect = Exception("Not found")
         result = backend.write("/new.txt", "hello world")
         assert result.error is None
         assert result.path == "/new.txt"
-        assert result.files_update is None
         mock_ws.files.upload.assert_called_once()
+        call_args = mock_ws.files.upload.call_args
+        assert call_args[1]["contents"].read() == b"hello world"
 
-    def test_write_existing_file_errors(
+    def test_write_existing_file_replaces_it(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test that writing to existing file returns error."""
+        """Writing to an existing path replaces it rather than erroring."""
         mock_ws.files.get_metadata.return_value = MagicMock()
         result = backend.write("/existing.txt", "content")
+        assert result.error is None
+        assert result.path == "/existing.txt"
+        assert mock_ws.files.upload.call_args[1]["overwrite"] is True
+
+    def test_write_upload_failure_is_an_error(
+        self,
+        backend: DatabricksVolumeBackend,
+        mock_ws: MagicMock,
+    ) -> None:
+        """An upload failure is reported in the result, not raised."""
+        mock_ws.files.upload.side_effect = Exception("quota exceeded")
+        result = backend.write("/new.txt", "content")
+        assert result.path is None
         assert result.error is not None
-        assert "already exists" in result.error
-        mock_ws.files.upload.assert_not_called()
+        assert "quota exceeded" in result.error
 
     def test_write_creates_parent_directory(
         self,
@@ -260,7 +345,6 @@ class TestWrite:
         mock_ws: MagicMock,
     ) -> None:
         """Test that write creates parent directories."""
-        mock_ws.files.get_metadata.side_effect = Exception("Not found")
         backend.write("/deep/nested/file.txt", "content")
         mock_ws.files.create_directory.assert_called_once_with(
             "/Volumes/cat/schema/vol/deep/nested"
@@ -287,7 +371,6 @@ class TestEdit:
         assert result.error is None
         assert result.path == "/file.txt"
         assert result.occurrences == 1
-        assert result.files_update is None
         # Verify re-upload with new content
         call_args = mock_ws.files.upload.call_args
         uploaded = call_args[1]["contents"].read()
@@ -342,13 +425,13 @@ class TestEdit:
 
 
 # ------------------------------------------------------------------
-# grep_raw tests
+# grep tests
 # ------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestGrepRaw:
-    """Tests for grep_raw."""
+class TestGrep:
+    """Tests for grep."""
 
     def test_grep_finds_matches(
         self,
@@ -362,13 +445,15 @@ class TestGrepRaw:
         mock_ws.files.download.return_value = _make_download(
             "import os\nimport sys\nprint('hello')"
         )
-        matches = backend.grep_raw("import")
-        assert isinstance(matches, list)
-        assert len(matches) == 2
-        assert matches[0]["text"] == "import os"
-        assert matches[0]["line"] == 1
-        assert matches[1]["text"] == "import sys"
-        assert matches[1]["line"] == 2
+        result = backend.grep("import")
+        assert result.error is None
+        assert result.matches is not None
+        assert len(result.matches) == 2
+        assert result.matches[0]["text"] == "import os"
+        assert result.matches[0]["line"] == 1
+        assert result.matches[0]["path"] == "/file.py"
+        assert result.matches[1]["text"] == "import sys"
+        assert result.matches[1]["line"] == 2
 
     def test_grep_no_matches(
         self,
@@ -380,36 +465,64 @@ class TestGrepRaw:
             _DirectoryEntry(name="file.txt", is_directory=False, file_size=10),
         ]
         mock_ws.files.download.return_value = _make_download("hello world")
-        matches = backend.grep_raw("nonexistent")
-        assert matches == []
+        result = backend.grep("nonexistent")
+        assert result.matches == []
 
     def test_grep_with_glob_filter(
         self,
         backend: DatabricksVolumeBackend,
         mock_ws: MagicMock,
     ) -> None:
-        """Test grep with glob filters filenames."""
+        """Test grep with glob filters filenames before downloading."""
         mock_ws.files.list_directory_contents.return_value = [
             _DirectoryEntry(name="file.py", is_directory=False, file_size=10),
             _DirectoryEntry(name="file.txt", is_directory=False, file_size=10),
         ]
-        # Only download for .py files should happen
         mock_ws.files.download.return_value = _make_download("import os")
-        matches = backend.grep_raw("import", glob="*.py")
-        assert isinstance(matches, list)
-        # Only .py file should match
-        for m in matches:
-            assert m["path"].endswith(".py")
+        result = backend.grep("import", glob="*.py")
+        assert result.matches is not None
+        assert [m["path"] for m in result.matches] == ["/file.py"]
+        # The .txt file is filtered out before any download happens
+        assert mock_ws.files.download.call_count == 1
+
+    def test_grep_ignore_case(
+        self,
+        backend: DatabricksVolumeBackend,
+        mock_ws: MagicMock,
+    ) -> None:
+        """ignore_case matches case-insensitively, still as a literal."""
+        mock_ws.files.list_directory_contents.return_value = [
+            _DirectoryEntry(name="notes.txt", is_directory=False, file_size=10),
+        ]
+        mock_ws.files.download.return_value = _make_download("TODO: fix\nnothing")
+        result = backend.grep("todo", ignore_case=True)
+        assert result.matches is not None
+        assert [m["line"] for m in result.matches] == [1]
+
+    def test_grep_max_count_truncates(
+        self,
+        backend: DatabricksVolumeBackend,
+        mock_ws: MagicMock,
+    ) -> None:
+        """max_count caps the total matches and flags truncation."""
+        mock_ws.files.list_directory_contents.return_value = [
+            _DirectoryEntry(name="file.txt", is_directory=False, file_size=10),
+        ]
+        mock_ws.files.download.return_value = _make_download("a\na\na")
+        result = backend.grep("a", max_count=2)
+        assert result.matches is not None
+        assert len(result.matches) == 2
+        assert result.truncated is True
 
 
 # ------------------------------------------------------------------
-# glob_info tests
+# glob tests
 # ------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestGlobInfo:
-    """Tests for glob_info."""
+class TestGlob:
+    """Tests for glob."""
 
     def test_glob_matches_pattern(
         self,
@@ -422,9 +535,11 @@ class TestGlobInfo:
             _DirectoryEntry(name="readme.md", is_directory=False, file_size=50),
             _DirectoryEntry(name="test.py", is_directory=False, file_size=80),
         ]
-        results = backend.glob_info("*.py")
-        assert len(results) == 2
-        paths = [r["path"] for r in results]
+        result = backend.glob("*.py")
+        assert result.error is None
+        assert result.matches is not None
+        assert len(result.matches) == 2
+        paths = [r["path"] for r in result.matches]
         assert "/app.py" in paths
         assert "/test.py" in paths
 
@@ -437,8 +552,8 @@ class TestGlobInfo:
         mock_ws.files.list_directory_contents.return_value = [
             _DirectoryEntry(name="file.txt", is_directory=False, file_size=10),
         ]
-        results = backend.glob_info("*.py")
-        assert results == []
+        result = backend.glob("*.py")
+        assert result.matches == []
 
 
 # ------------------------------------------------------------------

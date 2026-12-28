@@ -223,6 +223,42 @@ def create_summarization_middleware(
     )
 
 
+_CONVERSATION_HISTORY_DIR = "/conversation_history"
+
+
+def _artifacts_root_for_history_prefix(history_path_prefix: str) -> str:
+    """Map a 0.5-era ``history_path_prefix`` onto a 0.7 ``artifacts_root``.
+
+    deepagents 0.7 removed ``history_path_prefix``. It writes history to
+    ``{artifacts_root}/conversation_history/<session>.md``, with the root
+    configured on ``CompositeBackend``. A prefix ending in
+    ``/conversation_history`` maps exactly onto that root, so existing configs
+    keep writing to the same files.
+
+    Args:
+        history_path_prefix: The configured prefix, e.g. ``"/conversation_history"``.
+
+    Returns:
+        The ``artifacts_root`` to configure (``"/"`` for the default prefix).
+
+    Raises:
+        ValueError: If the prefix does not end in ``/conversation_history``.
+            deepagents cannot place history anywhere else, and silently writing
+            it somewhere other than configured would be worse than failing.
+    """
+    normalized = "/" + history_path_prefix.strip().strip("/")
+    if normalized == _CONVERSATION_HISTORY_DIR:
+        return "/"
+    if normalized.endswith(_CONVERSATION_HISTORY_DIR):
+        return normalized[: -len(_CONVERSATION_HISTORY_DIR)]
+    raise ValueError(
+        f"history_path_prefix={history_path_prefix!r} cannot be honored: deepagents 0.7 "
+        f"writes history under '<artifacts_root>{_CONVERSATION_HISTORY_DIR}/'. Use a prefix "
+        f"ending in '{_CONVERSATION_HISTORY_DIR}' (e.g. '/team-a{_CONVERSATION_HISTORY_DIR}'), "
+        "or omit it for the default."
+    )
+
+
 def create_deep_summarization_middleware(
     model: str | LanguageModelLike,
     backend_type: str = "state",
@@ -269,7 +305,10 @@ def create_deep_summarization_middleware(
         keep: Context retention policy after summarization. Defaults to keeping
             last 20 messages.
         history_path_prefix: Path prefix for storing conversation history files.
-            Defaults to ``"/conversation_history"``.
+            Defaults to ``"/conversation_history"``. deepagents 0.7 removed this
+            argument; the prefix is now applied as the backend's
+            ``artifacts_root``, so it must end in ``/conversation_history``.
+            Other prefixes raise ``ValueError``.
         truncate_args_trigger: Threshold for triggering argument truncation.
             E.g., ``("messages", 50)`` or ``("fraction", 0.5)``. If None,
             truncation is disabled.
@@ -311,6 +350,7 @@ def create_deep_summarization_middleware(
     from dao_ai._extras import require_extra
 
     require_extra("deepagents", feature="Deep Agents summarization middleware")
+    from deepagents.backends import CompositeBackend
     from deepagents.middleware.summarization import (
         SummarizationMiddleware as DeepAgentsSummarizationMiddleware,
     )
@@ -321,6 +361,17 @@ def create_deep_summarization_middleware(
         root_dir=root_dir,
         volume_path=volume_path,
     )
+
+    # deepagents 0.7 takes the history location from the backend's
+    # artifacts_root instead of a constructor argument. Wrap only when the
+    # prefix moves the root, so the default config keeps the bare backend.
+    artifacts_root = _artifacts_root_for_history_prefix(history_path_prefix)
+    if artifacts_root != "/":
+        backend = CompositeBackend(
+            default=backend,
+            routes={},
+            artifacts_root=artifacts_root,
+        )
 
     # Build truncate_args_settings if trigger is specified
     truncate_args_settings: TruncateArgsSettings | None = None
@@ -345,7 +396,6 @@ def create_deep_summarization_middleware(
         backend=backend,
         trigger=trigger,
         keep=keep,
-        history_path_prefix=history_path_prefix,
         truncate_args_settings=truncate_args_settings,
     )
 

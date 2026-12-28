@@ -201,8 +201,8 @@ def create_subagent_middleware(
 
     Args:
         subagents: List of subagent specification dicts. Each must include
-            ``name``, ``description``, and ``system_prompt``. If None, only
-            a general-purpose subagent is created.
+            ``name``, ``description``, and ``system_prompt``. At least one
+            is required; deepagents raises ``ValueError`` for an empty list.
         backend_type: Backend for file storage. One of ``"state"``
             (ephemeral, default), ``"filesystem"`` (real disk),
             ``"store"`` (persistent), or ``"volume"`` (Databricks
@@ -268,11 +268,12 @@ def create_subagent_middleware(
         subagent_names=subagent_names,
     )
 
+    # deepagents requires at least one subagent here and raises its own clear
+    # error for an empty list, so ``subagents`` is always passed.
     kwargs: dict[str, Any] = {
         "backend": backend,
+        "subagents": _resolve_subagent_models(subagents or []),
     }
-    if subagents is not None:
-        kwargs["subagents"] = _resolve_subagent_models(subagents)
     if system_prompt is not None:
         kwargs["system_prompt"] = resolve_prompt(system_prompt)
     if task_description is not None:

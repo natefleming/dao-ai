@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import io
 from datetime import datetime
-from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 
 from databricks.sdk import WorkspaceClient
@@ -51,13 +50,18 @@ from deepagents.backends.protocol import (
     FileDownloadResponse,
     FileInfo,
     FileUploadResponse,
-    GrepMatch,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
     WriteResult,
 )
 from deepagents.backends.utils import (
-    check_empty_content,
-    format_content_with_line_numbers,
+    InvalidGlobPatternError,
+    compile_grep_include_glob,
+    grep_matches_from_files,
     perform_string_replacement,
+    slice_read_response,
 )
 from loguru import logger
 
@@ -67,6 +71,17 @@ if TYPE_CHECKING:
 __all__ = [
     "DatabricksVolumeBackend",
 ]
+
+
+def _agent_dir(path: str | None) -> str:
+    """Normalize an agent-relative directory path to ``/``-rooted form.
+
+    ``None`` and empty strings mean the volume root. Trailing slashes are
+    dropped so the result can be used as a prefix with ``+ "/"``.
+    """
+    if not path:
+        return "/"
+    return "/" + path.strip().strip("/")
 
 
 class DatabricksVolumeBackend(BackendProtocol):
@@ -87,7 +102,7 @@ class DatabricksVolumeBackend(BackendProtocol):
         >>> backend = DatabricksVolumeBackend(
         ...     volume_path="/Volumes/my_catalog/my_schema/workspace",
         ... )
-        >>> info = backend.ls_info("/")
+        >>> listing = backend.ls("/")
     """
 
     def __init__(
@@ -132,30 +147,56 @@ class DatabricksVolumeBackend(BackendProtocol):
             return suffix if suffix else "/"
         return abs_path
 
+    @staticmethod
+    def _relative_to(path: str, base: str) -> str:
+        """Return ``path`` relative to the search root ``base``.
+
+        Glob and grep include patterns are matched against this form, so a
+        pattern without ``/`` matches a basename at any depth below ``base``.
+        """
+        if base == "/":
+            return path.lstrip("/")
+        prefix = base + "/"
+        if path.startswith(prefix):
+            return path[len(prefix) :]
+        return path.lstrip("/")
+
+    def _download_text(self, abs_path: str) -> str:
+        """Download a volume file and decode it as UTF-8 text.
+
+        Raises:
+            Exception: If the download fails, or ``UnicodeDecodeError`` if the
+                file is not UTF-8 text.
+        """
+        resp = self._w.files.download(abs_path)
+        raw_bytes = resp.contents.read()
+        return raw_bytes.decode("utf-8")
+
     # ------------------------------------------------------------------
     # BackendProtocol implementation
     # ------------------------------------------------------------------
 
-    def ls_info(self, path: str) -> list[FileInfo]:
-        """List files and directories at the given path.
+    def ls(self, path: str) -> LsResult:
+        """List files and directories directly under the given directory.
 
         Args:
             path: Agent-relative directory path (e.g. ``"/"``, ``"/data"``).
 
         Returns:
-            List of ``FileInfo`` dicts with ``path``, ``is_dir``, and
-            ``size`` fields.
+            ``LsResult`` with ``entries`` (``FileInfo`` dicts carrying ``path``,
+            ``is_dir``, and best-effort ``size`` / ``modified_at``), or
+            ``error`` when the directory cannot be listed.
         """
         abs_dir = self._abs_path(path)
         try:
             entries = list(self._w.files.list_directory_contents(abs_dir))
         except Exception as exc:
             logger.warning(
-                "ls_info failed",
+                "ls failed",
                 path=abs_dir,
                 error=str(exc),
             )
-            return []
+            return LsResult(error=f"Cannot list '{path}': {exc}")
 
         results: list[FileInfo] = []
         for entry in entries:
@@ -184,15 +225,18 @@ class DatabricksVolumeBackend(BackendProtocol):
             results.append(info)
 
         results.sort(key=lambda x: x.get("path", ""))
-        return results
+        return LsResult(entries=results)
 
     def read(
         self,
         file_path: str,
         offset: int = 0,
         limit: int = 2000,
-    ) -> str:
-        """Read file content with line numbers.
+    ) -> ReadResult:
+        """Read a window of lines from a file.
+
+        Returns raw, unnumbered content. Line-number formatting and read
+        pagination notices are applied by the filesystem middleware, not here.
 
         Args:
             file_path: Agent-relative file path.
@@ -200,62 +244,43 @@ class DatabricksVolumeBackend(BackendProtocol):
             limit: Maximum number of lines to return.
 
         Returns:
-            Formatted content with line numbers, or an error string.
+            ``ReadResult`` carrying the window in ``file_data`` and its
+            pagination metadata, or ``error`` if the file cannot be read.
         """
         abs_path = self._abs_path(file_path)
         try:
-            resp = self._w.files.download(abs_path)
-            raw_bytes = resp.contents.read()
-            content = raw_bytes.decode("utf-8")
-        except Exception as exc:
-            return f"Error: File '{file_path}' not found ({exc})"
-
-        empty_msg = check_empty_content(content)
-        if empty_msg:
-            return empty_msg
-
-        lines = content.splitlines()
-        start_idx = offset
-        end_idx = min(start_idx + limit, len(lines))
-
-        if start_idx >= len(lines):
-            return (
-                f"Error: Line offset {offset} exceeds file length ({len(lines)} lines)"
+            content = self._download_text(abs_path)
+        except UnicodeDecodeError:
+            return ReadResult(
+                error=f"File '{file_path}' is not UTF-8 text and cannot be read as text"
             )
+        except Exception as exc:
+            return ReadResult(error=f"File '{file_path}' not found ({exc})")
 
-        selected = lines[start_idx:end_idx]
-        return format_content_with_line_numbers(selected, start_line=start_idx + 1)
+        return slice_read_response(
+            {"content": content, "encoding": "utf-8"},
+            offset,
+            limit,
+        )
 
     def write(
         self,
         file_path: str,
         content: str,
     ) -> WriteResult:
-        """Create a new file. Returns error if file already exists.
+        """Write content to a file, creating it or replacing it if it exists.
+
+        This follows the deepagents 0.7 protocol and the ``write_file`` tool
+        description, which tells the model that an existing file is replaced.
 
         Args:
-            file_path: Agent-relative path for the new file.
+            file_path: Agent-relative path for the file.
             content: Text content to write.
 
         Returns:
-            ``WriteResult`` with ``files_update=None`` (external backend).
+            ``WriteResult`` with ``path`` on success, or ``error``.
         """
         abs_path = self._abs_path(file_path)
-
-        # Check if file already exists (create-only semantics)
-        try:
-            self._w.files.get_metadata(abs_path)
-            return WriteResult(
-                error=(
-                    f"Cannot write to {file_path} because it already "
-                    f"exists. Read and then make an edit, or write to "
-                    f"a new path."
-                )
-            )
-        except Exception:
-            # File does not exist -- proceed to write
-            pass
-
         try:
             # Ensure parent directory exists
             parent = abs_path.rsplit("/", 1)[0]
@@ -269,9 +294,9 @@ class DatabricksVolumeBackend(BackendProtocol):
             self._w.files.upload(
                 abs_path,
                 contents=io.BytesIO(data),
-                overwrite=False,
+                overwrite=True,
             )
-            return WriteResult(path=file_path, files_update=None)
+            return WriteResult(path=file_path)
         except Exception as exc:
             return WriteResult(error=f"Error writing file '{file_path}': {exc}")
 
@@ -291,15 +316,15 @@ class DatabricksVolumeBackend(BackendProtocol):
             replace_all: If True, replace all occurrences.
 
         Returns:
-            ``EditResult`` with ``files_update=None`` (external backend).
+            ``EditResult`` with ``path`` and ``occurrences`` on success, or
+            ``error``.
         """
         abs_path = self._abs_path(file_path)
 
-        # Download current content
         try:
-            resp = self._w.files.download(abs_path)
-            raw_bytes = resp.contents.read()
-            content = raw_bytes.decode("utf-8")
+            content = self._download_text(abs_path)
+        except UnicodeDecodeError:
+            return EditResult(error=f"Error: File '{file_path}' is not UTF-8 text")
         except Exception:
             return EditResult(error=f"Error: File '{file_path}' not found")
 
@@ -322,94 +347,100 @@ class DatabricksVolumeBackend(BackendProtocol):
             )
             return EditResult(
                 path=file_path,
-                files_update=None,
                 occurrences=int(occurrences),
             )
         except Exception as exc:
             return EditResult(error=f"Error editing file '{file_path}': {exc}")
 
-    def grep_raw(
+    def grep(
         self,
         pattern: str,
         path: str | None = None,
         glob: str | None = None,
-    ) -> list[GrepMatch] | str:
-        """Search for a literal text pattern in files.
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
+    ) -> GrepResult:
+        """Search for a literal text pattern in files under ``path``.
 
-        Downloads files from the volume and scans content line by line.
+        Downloads the candidate files and delegates matching to deepagents'
+        ``grep_matches_from_files`` so literal matching, ``ignore_case`` and
+        ``max_count`` behave the same as on the other backends.
 
         Args:
-            pattern: Literal string to search for.
-            path: Optional directory path to search in.
-            glob: Optional glob pattern to filter filenames.
+            pattern: Literal string to search for (not a regex).
+            path: Optional directory to search in. Defaults to the volume root.
+            glob: Optional include pattern filtering which files are searched.
+            max_count: Optional total cap on the number of matches returned.
+            ignore_case: Match ``pattern`` case-insensitively.
 
         Returns:
-            List of ``GrepMatch`` dicts, or error string.
+            ``GrepResult`` with ``matches`` (``path``, ``line``, ``text``), or
+            ``error`` when ``glob`` is an invalid pattern.
         """
-        search_path = path or "/"
-        all_files = self._list_recursive(search_path)
+        search_path = _agent_dir(path)
 
+        matcher = None
         if glob:
-            all_files = [
-                f for f in all_files if fnmatch(f["path"].rsplit("/", 1)[-1], glob)
-            ]
-
-        matches: list[GrepMatch] = []
-        for file_info in all_files:
-            if file_info.get("is_dir"):
-                continue
-            file_rel = file_info["path"]
-            abs_fp = self._abs_path(file_rel)
             try:
-                resp = self._w.files.download(abs_fp)
-                raw = resp.contents.read()
-                text = raw.decode("utf-8")
-            except Exception:
+                matcher = compile_grep_include_glob(glob)
+            except InvalidGlobPatternError as exc:
+                return GrepResult(error=str(exc))
+
+        files: dict[str, dict[str, str]] = {}
+        for file_info in self._list_recursive(search_path):
+            file_rel = file_info["path"]
+            if matcher is not None and not matcher(
+                self._relative_to(file_rel, search_path)
+            ):
                 continue
+            try:
+                text = self._download_text(self._abs_path(file_rel))
+            except Exception as exc:
+                logger.debug(
+                    "grep skipped unreadable file",
+                    path=file_rel,
+                    error=str(exc),
+                )
+                continue
+            files[file_rel] = {"content": text, "encoding": "utf-8"}
 
-            for line_num, line in enumerate(text.splitlines(), 1):
-                if pattern in line:
-                    matches.append(
-                        {
-                            "path": file_rel,
-                            "line": line_num,
-                            "text": line,
-                        }
-                    )
-        return matches
+        return grep_matches_from_files(
+            files,
+            pattern,
+            path=search_path,
+            max_count=max_count,
+            ignore_case=ignore_case,
+        )
 
-    def glob_info(self, pattern: str, path: str = "/") -> list[FileInfo]:
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         """Find files matching a glob pattern.
+
+        Matching follows the shared backend include-glob contract: a pattern
+        without ``/`` matches the basename at any depth under ``path``, and a
+        pattern with ``/`` matches relative to ``path`` with ``**`` support.
 
         Args:
             pattern: Glob pattern (e.g. ``"*.py"``, ``"**/*.txt"``).
-            path: Base directory to search from.
+            path: Base directory to search from. Defaults to the volume root.
 
         Returns:
-            List of matching ``FileInfo`` dicts.
+            ``GlobResult`` with matching file ``FileInfo`` entries, or ``error``
+            when ``pattern`` is refused by the matcher.
         """
-        all_files = self._list_recursive(path)
+        search_path = _agent_dir(path)
+        try:
+            matcher = compile_grep_include_glob(pattern)
+        except InvalidGlobPatternError as exc:
+            return GlobResult(error=str(exc))
 
-        results: list[FileInfo] = []
-        for file_info in all_files:
-            if file_info.get("is_dir"):
-                continue
-            rel = file_info["path"]
-            # Build relative-to-search-path for matching
-            if path == "/" or path == "":
-                match_path = rel.lstrip("/")
-            else:
-                normalized = path.rstrip("/")
-                if rel.startswith(normalized + "/"):
-                    match_path = rel[len(normalized) + 1 :]
-                else:
-                    match_path = rel.lstrip("/")
-
-            if fnmatch(match_path, pattern):
-                results.append(file_info)
-
-        results.sort(key=lambda x: x.get("path", ""))
-        return results
+        matches: list[FileInfo] = [
+            file_info
+            for file_info in self._list_recursive(search_path)
+            if matcher(self._relative_to(file_info["path"], search_path))
+        ]
+        matches.sort(key=lambda x: x.get("path", ""))
+        return GlobResult(matches=matches)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Upload multiple files to the volume.
@@ -481,6 +512,9 @@ class DatabricksVolumeBackend(BackendProtocol):
     def _list_recursive(self, path: str) -> list[FileInfo]:
         """Recursively list all files under the given path.
 
+        A directory that cannot be listed is logged and skipped, so one
+        unreadable subtree does not abort a glob or grep.
+
         Args:
             path: Agent-relative directory path.
 
@@ -492,8 +526,15 @@ class DatabricksVolumeBackend(BackendProtocol):
 
         while stack:
             current = stack.pop()
-            entries = self.ls_info(current)
-            for entry in entries:
+            listing = self.ls(current)
+            if listing.error is not None:
+                logger.warning(
+                    "Skipping directory that could not be listed",
+                    path=current,
+                    error=listing.error,
+                )
+                continue
+            for entry in listing.entries or []:
                 if entry.get("is_dir"):
                     # Strip trailing slash for recursion
                     dir_path = entry["path"].rstrip("/")

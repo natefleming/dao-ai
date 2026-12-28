@@ -254,3 +254,41 @@ class TestResolveSubagent:
         # deepagents SkillsMiddleware wants source dirs (parent of leaf), not
         # the skill folder itself, so the resolver returns the parent.
         assert sub["skills"][0].endswith("/skills")
+
+
+@pytest.mark.unit
+class TestStoreBackendFromConfig:
+    """A ``deepagents.backends.StoreBackend`` backend FQN with no args still builds.
+
+    deepagents 0.7 requires a ``namespace`` factory; 0.5 configs without one
+    relied on its implicit scoping, which dao-ai now supplies.
+    """
+
+    def test_store_backend_without_args_gets_default_namespace(self) -> None:
+        from deepagents.backends import StoreBackend
+
+        from dao_ai.config import BackendModel
+        from dao_ai.middleware._backends import default_store_namespace
+        from dao_ai.orchestration.deep_agent import _resolve_backend
+
+        backend = _resolve_backend(
+            BackendModel(name="deepagents.backends.StoreBackend")
+        )
+        assert isinstance(backend, StoreBackend)
+        assert backend._namespace is default_store_namespace
+
+    def test_explicit_namespace_is_respected(self) -> None:
+        from dao_ai.config import BackendModel
+        from dao_ai.orchestration.deep_agent import _resolve_backend
+
+        backend = _resolve_backend(
+            BackendModel(
+                name="deepagents.backends.StoreBackend",
+                args={
+                    "namespace": "dao_ai.middleware._backends.default_store_namespace"
+                },
+            )
+        )
+        assert (
+            backend._namespace == "dao_ai.middleware._backends.default_store_namespace"
+        )
