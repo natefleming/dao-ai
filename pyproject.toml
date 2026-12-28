@@ -146,6 +146,9 @@ deepagents = [
 ]
 memory = [
     "langmem>=0.0.30",
+    # langmem imports orjson (langmem/utils.py) without declaring it; it used to
+    # arrive transitively via langsmith/langgraph, which no longer pull it in.
+    "orjson>=3.13.0",
 ]
 search = [
     "ddgs>=9.16.1",
@@ -205,6 +208,9 @@ deepagents = [
 ]
 memory = [
     "langmem>=0.0.30",
+    # langmem imports orjson (langmem/utils.py) without declaring it; it used to
+    # arrive transitively via langsmith/langgraph, which no longer pull it in.
+    "orjson>=3.13.0",
 ]
 search = [
     "ddgs>=9.16.1",

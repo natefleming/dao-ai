@@ -228,6 +228,11 @@ def create_search_user_profile_tool(
             for part in namespace
         )
         ns_str = "/".join(resolved_ns)
+        if any(part == "" for part in resolved_ns):
+            # No user identity resolved. LangGraph >=1.3 stores reject empty
+            # namespace labels, and an anonymous caller has no profile anyway.
+            logger.trace("No user identity for profile lookup", namespace=ns_str)
+            return "No user profile found. The profile will be built as you interact."
         try:
             item = await store.aget(resolved_ns, "default")
             if item is not None:
