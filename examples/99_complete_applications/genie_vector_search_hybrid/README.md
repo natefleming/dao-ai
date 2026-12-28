@@ -9,7 +9,7 @@
 | 🧮 **Structured path — Genie** | `genie_tool` (`type: genie`) talks to the **"Retail AI Genie Room"** space. Genie turns natural language into SQL and executes it against curated retail tables — right for aggregations, filters, counts, joins |
 | 🔎 **Unstructured path — Vector Search** | `vector_search_tool` (`type: vector_search`) runs ANN similarity search over `products_index`, embedding the `description` column with `databricks-gte-large-en` — right for fuzzy "find me something like…" product discovery |
 | 🧱 **Prerequisite-driven** | This directory ships **config only** — no `data/`, no `functions/`. The Genie space, the `products` source table, and the `products_index` are **prerequisites** you point the config at |
-| 🎛️ **Single reasoning model** | `databricks-claude-sonnet-4` at `temperature: 0.1` drives both workers *and* the supervisor router — consistent, low-variance routing and answers |
+| 🎛️ **Single reasoning model** | `databricks-claude-sonnet-5` at `temperature: 0.1` drives both workers *and* the supervisor router — consistent, low-variance routing and answers |
 
 > ⚠️ **This is a skeleton/template example.** The two worker agents ship with **placeholder** `prompt` and `handoff_prompt` text (literally `"Answers questions about foo"` / `"…about bar"`). The *retrieval wiring* — Genie room, Vector Search index, retriever, tools, supervisor — is real and complete; the agent instructions are stubs you are expected to fill in for your domain. Everything below documents what the config wires up, and flags the stubs where they matter.
 
@@ -72,8 +72,8 @@ This is **hub-and-spoke**: workers never hand off to each other, only back to th
 
 | Agent | Model | Tool | Retrieval kind | What it is for |
 |---|---|---|---|---|
-| `genie` | `databricks-claude-sonnet-4` | `genie_tool` (`type: genie`) → **Retail AI Genie Room** | **Structured** (NL → SQL over Delta tables) | Analytical questions that need aggregation, filtering, counting, or joining governed retail data |
-| `vector_search` | `databricks-claude-sonnet-4` | `product_vector_search_tool` (`type: vector_search`) → `products_index` | **Unstructured** (ANN semantic similarity) | Open-ended product discovery over the free-text `description` column |
+| `genie` | `databricks-claude-sonnet-5` | `genie_tool` (`type: genie`) → **Retail AI Genie Room** | **Structured** (NL → SQL over Delta tables) | Analytical questions that need aggregation, filtering, counting, or joining governed retail data |
+| `vector_search` | `databricks-claude-sonnet-5` | `product_vector_search_tool` (`type: vector_search`) → `products_index` | **Unstructured** (ANN semantic similarity) | Open-ended product discovery over the free-text `description` column |
 
 **Genie path (structured).** `genie_tool` targets the Genie space `space_id: 01f01c91f1f414d59daaefd2b7ec82ea` (overridable via `RETAIL_AI_GENIE_SPACE_ID`). Genie translates the user's natural language into SQL and runs it against the tables in that space, so this path is authoritative for "how many", "what's the total", "which stores", "filter by X" style questions.
 
@@ -92,7 +92,7 @@ Structured and unstructured retrieval have different failure modes and different
 There is no fixed order between the two paths — a turn needs *one or the other* (occasionally both). A supervisor is the natural fit: it inspects the turn and routes. A linear pipeline would force every question through a stage it doesn't need. (When stages *do* have a fixed order, the [commerce](../commerce/commerce_supervisor.README.md) pipeline/swarm variants are the better reference.)
 
 ### Why the same model everywhere?
-Routing quality and answer quality both benefit from a strong reasoner, and at `temperature: 0.1` `databricks-claude-sonnet-4` gives low-variance routing. Keeping one model alias (`default_llm`) across supervisor + both workers keeps the example minimal; you can split it later (e.g. a cheaper router) exactly as the larger commerce examples do.
+Routing quality and answer quality both benefit from a strong reasoner, and at `temperature: 0.1` `databricks-claude-sonnet-5` gives low-variance routing. Keeping one model alias (`default_llm`) across supervisor + both workers keeps the example minimal; you can split it later (e.g. a cheaper router) exactly as the larger commerce examples do.
 
 ### Why is there no `data/` or `functions/` directory?
 This example is about **routing between two existing stores**, not provisioning them. The Genie space, the `products` table, and `products_index` are **prerequisites**. That keeps the example focused on the hybrid-retrieval pattern rather than on data setup — and makes it a drop-in template to point at retail data you already have.

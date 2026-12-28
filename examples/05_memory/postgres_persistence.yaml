@@ -129,6 +129,9 @@ app:
   log_level: INFO
 
   registered_model:
+    schema:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
     name: postgres_persistence_dao
 
   agents:

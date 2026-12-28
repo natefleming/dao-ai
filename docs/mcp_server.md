@@ -418,7 +418,7 @@ client = MultiServerMCPClient(
 )
 ```
 
-**Known limitation**: `langchain-mcp-adapters` v0.3.0 does not plumb
+**Known limitation**: `langchain-mcp-adapters` (through v0.3.2) does not plumb
 per-call `meta=` through to `session.call_tool`, so the `_meta` channel
 is currently unreachable from LangChain callers — use the header
 channel above. This is a trivial upstream fix
@@ -735,7 +735,7 @@ conversations](#stateful-conversations) for the rationale), a LangGraph
 parent injects it as an HTTP header via a per-call
 `ToolCallInterceptor` — the child LLM never sees the id.
 
-**Known limitation**: `langchain-mcp-adapters` v0.3.0 does not plumb
+**Known limitation**: `langchain-mcp-adapters` (through v0.3.2) does not plumb
 per-call `meta=` through to `session.call_tool`, so the `_meta` channel
 isn't reachable from LangChain callers today. Use the header
 interceptor pattern below. A trivial upstream PR

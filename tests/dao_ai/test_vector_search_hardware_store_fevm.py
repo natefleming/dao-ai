@@ -216,11 +216,11 @@ class TestHardwareStoreDynamicSchema:
                     f"span {span.name} carries a not-present-in-index event: {joined}"
                 )
 
-    def test_yaml_column_intersection_dropped_with_warning(self) -> None:
-        """YAML declares a bogus column not on the live index → dropped
-        from the Literal enum before the tool is built. The LLM cannot
-        emit a filter using it. Regression guard for the WARN+drop path
-        against a real describe() payload."""
+    def test_declared_bare_columns_are_used_verbatim(self) -> None:
+        """Bare-string ``columns`` are authoritative: the enum is exactly the
+        declared names (no intersection with the live index since 3b55e92a);
+        the UC lookup only enriches descriptions. Columns are never invented
+        from the index when the user declared a list."""
         retriever = _hardware_store_retriever(
             columns=[
                 "product_id",
@@ -234,8 +234,13 @@ class TestHardwareStoreDynamicSchema:
         enum = tool.args_schema.model_json_schema()["$defs"]["DynamicFilterItem"][
             "properties"
         ]["key"]["enum"]
-        assert "product_name" in enum
-        assert "brand_name" in enum
-        assert not any(k.startswith("nonexistent_column_xyz") for k in enum), (
-            f"bogus YAML column leaked into enum: {enum!r}"
+        declared = {
+            "product_id",
+            "product_name",
+            "brand_name",
+            "nonexistent_column_xyz",
+        }
+        base_columns = {key.split(" ")[0] for key in enum}
+        assert base_columns == declared, (
+            f"enum columns {sorted(base_columns)} differ from the declared list"
         )

@@ -5,6 +5,13 @@ The Agent Card is the discovery document served at
 name, capabilities, supported skills, and security requirements before
 calling the JSON-RPC endpoint.
 
+The card is advertised with two JSON-RPC interfaces at the same URL: one
+for protocol 1.0 and one for protocol 0.3. The SDK's card serializer
+(``a2a.server.request_handlers.response_helpers.agent_card_to_dict``) adds
+the top-level v0.3 fields (``url``, ``protocolVersion``,
+``preferredTransport``, ``security``) when a 0.3 interface is present, so
+0.3-only clients can discover the endpoint from the same document.
+
 Defaults (used when ``config.app.a2a`` is unset or fields are unset):
 
 * ``skills``         — one per entry in ``config.agents`` (sub-agent name +
@@ -27,14 +34,19 @@ from typing import TYPE_CHECKING
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentInterface,
     AgentProvider,
     AgentSkill,
-    HTTPAuthSecurityScheme,
-    OAuth2SecurityScheme,
+    SecurityRequirement,
     SecurityScheme,
+    StringList,
+)
+from a2a.utils.constants import (
+    PROTOCOL_VERSION_0_3,
+    PROTOCOL_VERSION_1_0,
+    TransportProtocol,
 )
 from loguru import logger
-from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from dao_ai.config import A2AModel, AppConfig
@@ -105,9 +117,9 @@ def _derive_skills(config: "AppConfig", a2a: "A2AModel") -> list[AgentSkill]:
                 name=s.name,
                 description=(s.description or s.name).rstrip(),
                 tags=list(s.tags),
-                examples=list(s.examples) if s.examples else None,
-                input_modes=list(s.input_modes) if s.input_modes else None,
-                output_modes=list(s.output_modes) if s.output_modes else None,
+                examples=list(s.examples),
+                input_modes=list(s.input_modes or []),
+                output_modes=list(s.output_modes or []),
             )
             for s in a2a.skills
         ]
@@ -144,11 +156,11 @@ def _derive_skills(config: "AppConfig", a2a: "A2AModel") -> list[AgentSkill]:
         tags = ["dao-ai", "sub-agent"]
         if isinstance(extra_tags, list) and all(isinstance(t, str) for t in extra_tags):
             tags = list(dict.fromkeys([*tags, *extra_tags]))
-        examples = None
+        examples: list[str] = []
         if isinstance(extra_examples, list) and all(
             isinstance(e, str) for e in extra_examples
         ):
-            examples = list(extra_examples) or None
+            examples = list(extra_examples)
         derived.append(
             AgentSkill(
                 id=sub_name,
@@ -185,7 +197,7 @@ def _derive_skills(config: "AppConfig", a2a: "A2AModel") -> list[AgentSkill]:
 
 
 def _any_resource_obo(config: "AppConfig") -> bool:
-    """True iff any ``IsDatabricksResource`` in the config has ``on_behalf_of_user=True``.
+    """True iff any ``IsDatabricksResource`` has ``on_behalf_of_user=True``.
 
     Walks the AppConfig Pydantic tree (BaseModel fields, lists, dicts, tuples,
     sets) and short-circuits on the first OBO-enabled resource. Cycle-safe
@@ -196,6 +208,8 @@ def _any_resource_obo(config: "AppConfig") -> bool:
     GenieRoomModel, VectorStoreModel, WarehouseModel, FunctionModel, etc.)
     is covered without enumeration.
     """
+    from pydantic import BaseModel
+
     from dao_ai.config import IsDatabricksResource
 
     seen: set[int] = set()
@@ -227,8 +241,8 @@ def _derive_security_schemes(
 
     Resolution:
 
-    1. Explicit ``a2a.security_schemes`` wins (already validated against
-       a2a-sdk's SecurityScheme discriminated union at config-load time).
+    1. Explicit ``a2a.security_schemes`` wins (already normalised to the
+       a2a-sdk ``SecurityScheme`` wrapper at config-load time).
     2. Otherwise resolve effective OBO:
        * ``a2a.on_behalf_of_user`` is True/False — use that.
        * ``a2a.on_behalf_of_user`` is None (default) — scan resources for
@@ -247,28 +261,21 @@ def _derive_security_schemes(
     if obo is None:
         obo = _any_resource_obo(config)
 
-    if not obo:
-        return {
-            "bearer": HTTPAuthSecurityScheme(
-                scheme="bearer",
-                bearer_format="Databricks PAT or OAuth M2M token",
-                description=(
-                    "Databricks Apps forwards the caller's bearer token via "
-                    "``x-forwarded-access-token`` to the dao-ai agent."
-                ),
-            )
-        }
-
-    # OBO in play — full OAuth2 declaration + bearer wire-shape, paired.
     from dao_ai.apps.a2a.security import (
         BEARER_DATABRICKS_OBO,
+        BEARER_DATABRICKS_PAT,
+        normalize_security_scheme,
         oauth2_databricks_obo,
     )
 
+    if not obo:
+        return {"bearer": normalize_security_scheme(BEARER_DATABRICKS_PAT)}
+
+    # OBO in play — full OAuth2 declaration + bearer wire-shape, paired.
     try:
         return {
-            "oauth2": oauth2_databricks_obo(),
-            "bearer": BEARER_DATABRICKS_OBO,
+            "oauth2": normalize_security_scheme(oauth2_databricks_obo()),
+            "bearer": normalize_security_scheme(BEARER_DATABRICKS_OBO),
         }
     except ValueError as exc:
         logger.warning(
@@ -276,41 +283,22 @@ def _derive_security_schemes(
             "falling back to OBO bearer-only scheme. {err}",
             err=exc,
         )
-        return {"bearer": BEARER_DATABRICKS_OBO}
+        return {"bearer": normalize_security_scheme(BEARER_DATABRICKS_OBO)}
 
 
-def _scheme_inner(scheme: object) -> object:
-    """Unwrap an ``a2a.types.SecurityScheme`` RootModel to its concrete
-    discriminated-union member. Pass-through for already-concrete schemes."""
-    return getattr(scheme, "root", scheme)
-
-
-def _scheme_scopes(scheme: object) -> list[str]:
+def _scheme_scopes(scheme: SecurityScheme) -> list[str]:
     """Return the scope names declared on a scheme, in spec-correct order.
 
     For OAuth2 schemes that publish a ``flows.authorization_code.scopes``
     map, returns its keys. For all other scheme kinds, returns an empty
     list (matches OpenAPI 3 'no scopes required').
     """
-    inner = _scheme_inner(scheme)
-    if isinstance(inner, OAuth2SecurityScheme):
-        flows = getattr(inner, "flows", None)
-        ac = getattr(flows, "authorization_code", None) if flows else None
-        if ac is not None and getattr(ac, "scopes", None):
-            return list(ac.scopes.keys())
-    return []
-
-
-def _derive_state_transition_history(config: "AppConfig", a2a: "A2AModel") -> bool:
-    """Auto-derive whether the agent retains A2A task state transitions.
-
-    True iff the A2A task store is backed by a database — i.e., tasks
-    persist across restarts and clients can fetch their state history.
-    """
-    task_store = getattr(a2a, "task_store", None)
-    if task_store is None:
-        return False
-    return getattr(task_store, "database", None) is not None
+    if not scheme.HasField("oauth2_security_scheme"):
+        return []
+    flows = scheme.oauth2_security_scheme.flows
+    if not flows.HasField("authorization_code"):
+        return []
+    return list(flows.authorization_code.scopes.keys())
 
 
 def build_agent_card(config: "AppConfig") -> AgentCard:
@@ -331,53 +319,74 @@ def build_agent_card(config: "AppConfig") -> AgentCard:
 
     skills = _derive_skills(config, a2a)
     security_schemes = _derive_security_schemes(config, a2a)
-    security: list[dict[str, list[str]]] | None = None
-    if security_schemes:
-        # One requirement object per scheme so the array is interpreted as
-        # OR-of-AND (per OpenAPI 3 / A2A spec): callers can satisfy any
-        # single entry. For oauth2 schemes, advertise the required scope
-        # names declared on the scheme's authorization_code flow.
-        security = [
-            {key: _scheme_scopes(scheme)} for key, scheme in security_schemes.items()
-        ]
-
-    sth = a2a.state_transition_history
-    if sth is None:
-        sth = _derive_state_transition_history(config, a2a)
-    capabilities = AgentCapabilities(
-        streaming=a2a.streaming,
-        push_notifications=a2a.push_notifications,
-        state_transition_history=sth,
-    )
-
-    provider = None
-    if a2a.provider is not None:
-        provider = AgentProvider(
-            organization=a2a.provider.organization,
-            url=a2a.provider.url,
-        )
 
     card = AgentCard(
         name=name,
         description=description,
-        url=_resolve_server_url(a2a, DEFAULT_A2A_RPC_PATH),
         version=_dao_ai_version(),
-        capabilities=capabilities,
+        capabilities=AgentCapabilities(
+            streaming=a2a.streaming,
+            push_notifications=a2a.push_notifications,
+        ),
         default_input_modes=list(a2a.default_input_modes),
         default_output_modes=list(a2a.default_output_modes),
         skills=skills,
-        security_schemes=security_schemes,
-        security=security,
-        provider=provider,
-        documentation_url=a2a.documentation_url,
-        icon_url=a2a.icon_url,
     )
+
+    url = _resolve_server_url(a2a, DEFAULT_A2A_RPC_PATH)
+    # 1.0 first so 1.x clients prefer it; the 0.3 entry lets 0.3-only clients
+    # discover the same endpoint through the legacy top-level fields.
+    card.supported_interfaces.extend(
+        [
+            AgentInterface(
+                url=url,
+                protocol_binding=TransportProtocol.JSONRPC.value,
+                protocol_version=PROTOCOL_VERSION_1_0,
+            ),
+            AgentInterface(
+                url=url,
+                protocol_binding=TransportProtocol.JSONRPC.value,
+                protocol_version=PROTOCOL_VERSION_0_3,
+            ),
+        ]
+    )
+
+    if a2a.provider is not None:
+        card.provider.CopyFrom(
+            AgentProvider(
+                organization=a2a.provider.organization,
+                url=a2a.provider.url,
+            )
+        )
+    if a2a.documentation_url:
+        card.documentation_url = a2a.documentation_url
+    if a2a.icon_url:
+        card.icon_url = a2a.icon_url
+
+    if security_schemes:
+        for key, scheme in security_schemes.items():
+            card.security_schemes[key].CopyFrom(scheme)
+        # One requirement object per scheme so the array is interpreted as
+        # OR-of-AND (per OpenAPI 3 / A2A spec): callers can satisfy any
+        # single entry. For oauth2 schemes, advertise the required scope
+        # names declared on the scheme's authorization_code flow.
+        card.security_requirements.extend(
+            SecurityRequirement(schemes={key: StringList(list=_scheme_scopes(scheme))})
+            for key, scheme in security_schemes.items()
+        )
+
+    if a2a.state_transition_history is not None:
+        logger.warning(
+            "a2a.state_transition_history is not advertised: the a2a-sdk 1.x "
+            "AgentCapabilities has no such field",
+            requested=a2a.state_transition_history,
+        )
 
     logger.debug(
         "Built A2A Agent Card",
         name=name,
         skills_count=len(skills),
         security_schemes=list(security_schemes.keys()) if security_schemes else [],
-        url=card.url,
+        url=url,
     )
     return card

@@ -150,6 +150,53 @@ def _is_auth_discovery_error(exc: BaseException) -> bool:
     return _walk(exc)
 
 
+def _disambiguate_tool_names(tools: dict[str, Sequence[RunnableLike]]) -> None:
+    """Rename runtime tools whose names collide across different ToolModels.
+
+    Two ToolModels can wrap the same function (for example an audited and a
+    HITL-only variant of one factory), which yields two tools with the same
+    runtime name. The model then sees duplicate tool names, and per-tool
+    middleware keyed by name (HITL, audit, call limits) silently applies one
+    model's settings to both. Each colliding tool is renamed after the
+    ToolModel that produced it (``<tool model>`` for a single tool,
+    ``<tool model>_<tool>`` within a toolkit) and written back to
+    ``tool_registry`` so :func:`resolve_tool_names` returns the same names to
+    that middleware. Non-colliding tools keep their names; a new name that is
+    already taken gets a numeric suffix (``_2``, ``_3``, ...).
+    """
+    owners: dict[str, set[str]] = {}
+    for model_name, tool_list in tools.items():
+        for item in tool_list:
+            if isinstance(item, BaseTool):
+                owners.setdefault(item.name, set()).add(model_name)
+    colliding: set[str] = {name for name, models in owners.items() if len(models) > 1}
+    if not colliding:
+        return
+    taken: set[str] = set(owners) - colliding
+    for model_name, tool_list in list(tools.items()):
+        if not any(isinstance(t, BaseTool) and t.name in colliding for t in tool_list):
+            continue
+        renamed: list[RunnableLike] = []
+        for item in tool_list:
+            if isinstance(item, BaseTool) and item.name in colliding:
+                base = model_name if len(tool_list) == 1 else f"{model_name}_{item.name}"
+                new_name, suffix = base, 2
+                while new_name in taken:
+                    new_name, suffix = f"{base}_{suffix}", suffix + 1
+                taken.add(new_name)
+                logger.warning(
+                    "Tool name shared by several tool configs; exposing it under the "
+                    "config name so the model and per-tool middleware can tell them apart",
+                    tool_name=item.name,
+                    renamed_to=new_name,
+                    tool_model=model_name,
+                )
+                item = item.model_copy(update={"name": new_name})
+            renamed.append(item)
+        tools[model_name] = renamed
+        tool_registry[model_name] = renamed
+
+
 def create_tools(tool_models: Sequence[ToolModel]) -> Sequence[RunnableLike]:
     """
     Create a list of tools based on the provided configuration.
@@ -221,6 +268,8 @@ def create_tools(tool_models: Sequence[ToolModel]) -> Sequence[RunnableLike]:
             logger.trace("Tools already registered", tool_name=name)
 
         tools[name] = registered_tools
+
+    _disambiguate_tool_names(tools)
 
     all_tools: Sequence[RunnableLike] = [
         t for tool_list in tools.values() for t in tool_list

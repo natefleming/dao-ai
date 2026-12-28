@@ -30,7 +30,7 @@ parameters:
     default: hardware_store
   llm:
     description: Chat/reasoning serving endpoint for the agent.
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
 
 schemas:
   retail_schema: &retail_schema

@@ -18,7 +18,7 @@ parameters:
     default: databricks-claude-opus-4-6
   fallback_llm:
     description: Fallback chat serving endpoint when a primary endpoint is unavailable
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   genie_space_id:
     description: Genie space id for the Executive Research Genie room
     default: 01f05dd06c421ad6b522bf7a517cf6d2

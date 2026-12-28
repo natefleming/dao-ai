@@ -220,7 +220,7 @@ resources:
   # Models - use caller's permissions for model access
   models:
     claude: &claude
-      name: databricks-claude-3-7-sonnet
+      name: databricks-claude-sonnet-5
       on_behalf_of_user: true      # Inherits caller's model access
   
   # Warehouses - execute SQL as the calling user
@@ -938,26 +938,26 @@ middleware:
   veracity_check:
     name: dao_ai.middleware.create_veracity_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
 
   # Relevance - ensures response addresses the actual query
   relevance_check:
     name: dao_ai.middleware.create_relevance_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
 
   # Tone - validates against preset profiles (professional, casual, technical, empathetic, concise)
   tone_check:
     name: dao_ai.middleware.create_tone_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
       tone: professional
 
   # Conciseness - hybrid length check + LLM verbosity evaluation
   conciseness_check:
     name: dao_ai.middleware.create_conciseness_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
       max_length: 2000
       check_verbosity: true
 ```
@@ -1020,7 +1020,7 @@ middleware:
   safety_check:
     name: dao_ai.middleware.create_safety_guardrail_middleware
     args:
-      safety_model: "databricks:/databricks-claude-3-7-sonnet"
+      safety_model: "databricks:/databricks-claude-sonnet-5"
 ```
 
 **Real-world example:**  
@@ -1723,8 +1723,7 @@ schemas:
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 4096
 
 # Volume path can also reference a VolumePathModel from config
@@ -2093,8 +2092,8 @@ end-to-end demo notebook.
 ## 19. Google A2A (Agent2Agent) Protocol Support
 
 **What is this?** Every dao-ai agent deployed to **Databricks Apps**
-automatically exposes a fully [A2A v0.3-compliant](https://a2a-protocol.org)
-endpoint *alongside* the existing OpenAI Responses contract — same agent,
+automatically exposes an [A2A protocol 1.0](https://a2a-protocol.org)
+endpoint (which also serves 0.3 clients) *alongside* the existing OpenAI Responses contract — same agent,
 same LangGraph, same checkpointer, two protocols on one FastAPI app.
 
 **Why this matters:**
@@ -2104,7 +2103,7 @@ same LangGraph, same checkpointer, two protocols on one FastAPI app.
 - **Zero config to enable.** A2A is on by default on every Apps deployment. Set `app.a2a.enabled: false` to opt out.
 - **Same dao-ai capabilities, exposed on a different wire.** HITL, OBO,
   conversation history (`thread_id`↔`contextId`), custom inputs (via
-  `DataPart`), and long-running task persistence (via Lakebase-backed
+  data parts), and long-running task persistence (via Lakebase-backed
   `TaskStore`) all flow through A2A unchanged.
 - **No duplication.** The HITL decision logic is shared between the
   Responses and A2A paths via a common helper (`dao_ai.hitl.decide_graph_turn`),
@@ -2113,8 +2112,9 @@ same LangGraph, same checkpointer, two protocols on one FastAPI app.
 **What you get on every Apps deployment:**
 - `GET  /.well-known/agent-card.json` — discovery card with skills,
   capabilities, and security schemes auto-derived from your config.
-- `POST /a2a` — JSON-RPC 2.0 implementing `message/send`, `message/stream`
-  (SSE), `tasks/get`, `tasks/list`, `tasks/cancel`, `tasks/subscribe`.
+- `POST /a2a` — JSON-RPC 2.0: the 1.0 methods (`SendMessage`,
+  `SendStreamingMessage` (SSE), `GetTask`, `ListTasks`, `CancelTask`) and, for
+  0.3 clients, `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`.
 
 **Minimal config:**
 
@@ -2134,7 +2134,7 @@ app:
 **Documentation:**
 - **[A2A Protocol Support](a2a_protocol.md)** — full reference covering
   the wire mappings, configuration surface, HITL/OBO semantics, task
-  store selection, and scope of v0.3 compliance.
+  store selection, and protocol compliance (1.0 and 0.3).
 
 **Example:** [`examples/19_a2a_protocol/a2a_minimal.yaml`](https://github.com/natefleming/dao-ai/blob/main/examples/19_a2a_protocol/a2a_minimal.yaml)
 is a deploy-ready, dependency-free A2A agent; [`examples/19_a2a_protocol/client/client.py`](https://github.com/natefleming/dao-ai/blob/main/examples/19_a2a_protocol/client/client.py)

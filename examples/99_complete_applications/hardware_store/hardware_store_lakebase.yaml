@@ -19,7 +19,7 @@ parameters:
     default: databricks-claude-sonnet-5
   fallback_llm:
     description: Fallback chat serving endpoint when the primary endpoint errors.
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   fast_llm:
     description: Fast/cheap serving endpoint for supervisor routing and memory query.
     default: databricks-gpt-oss-120b

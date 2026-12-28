@@ -17,7 +17,7 @@
 
 parameters:
   llm:
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   embedding_model:
     default: databricks-gte-large-en
   lakebase_project:
@@ -137,6 +137,9 @@ agents:
 app:
   name: dao-ai-lb-reranked-example
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: dao_ai_lb_reranked_example
   agents:
     - name: kb_agent

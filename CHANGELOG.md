@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **Agent Bricks 2.0 (`databricks-agentbricks` 0.14).** See [`docs/agent_bricks.md`](docs/agent_bricks.md).
+  - **Full memory toolkit.** `agentbricks_memory` binds `remember`, `recall`, `forget` and `list_memories`, and `tools:` selects a subset.
+  - **Memory distillation.** `session_store.memory_pipeline` provisions a server-side Agent Bricks pipeline (always-on, scheduled or manual) that distills a Session Store into a Memory Store. dao-ai mirrors each turn's user and assistant text into the session as readable items, because the LangGraph checkpoint data cannot be distilled.
+  - **Store provisioning and grants.** At deploy, referenced Session and Memory Stores are created when missing (`create_if_missing: false` opts out), and the runtime service principal is granted WRITE (Apps, and Model Serving with `app.service_principal`). Store names are validated when the config loads.
+  - **Durable runtime.** `app.durable_runtime` serves an App through `DurableAgentServer`: `/api/invocations` (synchronous, SSE streaming, or background), polling, event replay, idempotent invocation ids, a Lakebase runtime store and crash recovery. `/invocations`, the chat UI and the dao-ai routes are unchanged. OBO tokens stay in memory, and failed agent turns are recorded as `failed`.
+- **A2A protocol 1.0.** a2a-sdk 1.x. The server also accepts 0.3 clients on the same endpoint, and the A2A tool client talks to 0.3-only agents.
+
+### Changed
+
+- **Dependencies raised to their latest compatible releases**, including mlflow 3.19, langgraph 1.3, langchain 1.7, databricks-sdk 0.180, a2a-sdk 1.4 and deepagents 0.7. Held back by upstream constraints:
+  - `mcp<2`: `langchain-mcp-adapters` does not support mcp 2.
+  - `databricks-langchain` 0.21: pinned by databricks-agentbricks.
+  - `unitycatalog-ai` 0.3.2 and `databricks-connect<17.1`: later unitycatalog-ai releases cap databricks-sdk and typing-extensions.
+- **Memory tools are per user by default.** An `agentbricks_memory` tool without `actor` now resolves the actor from each request's verified caller identity, instead of sharing one partition across a deployment: the Apps-authenticated user (by email) or the OBO user on Model Serving. A `user_id` in the request body is ignored there. When no verified identity exists, the memory tools refuse the call; `allow_client_identity: true` trusts the request's `user_id` instead, for trusted-backend callers only. Set `actor` to keep a shared partition.
+- **A2A tasks are scoped to the caller.** On Apps, both task stores key tasks by the user the Apps proxy authenticated, so `GetTask`, `ListTasks` and `CancelTask` only see the caller's own tasks. The Lakebase table gains an `owner` column (added automatically). Existing rows get an empty owner and are no longer visible to authenticated callers.
+- **Tools that share a runtime name are renamed.** When two tool configs produce the same tool name (for example two variants of one function), each tool is exposed under its config name, so the model and the per-tool HITL, audit, retry and context-editing settings can tell them apart.
+- **deepagents 0.7.** `history_path_prefix` must end in `/conversation_history` and maps to `CompositeBackend.artifacts_root`. Volume `read_file` output uses the 0.7 numbered-line format, and `write_file` replaces an existing file.
+- **Examples.**
+  - Retired Foundation Model API models were replaced, and `temperature` was removed where the model is a Claude 5 model (they reject it).
+  - 15 examples gained a `registered_model` schema.
+  - `obo_basic` calls its governed UC functions through OBO `type: sql` tools.
+  - The audited HITL example passes Lakebase credentials to Model Serving.
+
+### Fixed
+
+- `--as-mcp` Apps rejected every request with 421 because of FastMCP's localhost-only Host check.
+- Model Serving deploys with an unqualified `registered_model` now fail before registration with a clear fix, rather than inside the deploy job.
+- Audit receipts are written for the tools the agent actually runs. They keyed on the raw factory name before.
+- `LakebaseTaskStore.ListTasks` skips rows it cannot decode instead of failing the whole call, and filters by status in SQL.
+- A failure creating Agent Bricks stores no longer aborts an `agent up` deploy, and a failed trace-table grant no longer skips store provisioning.
+- The transcript mirror no longer serializes every session behind one lock, and its session cache is bounded.
+- A tool renamed to avoid a name collision can no longer take a name another tool already uses.
+- `search_user_profile` no longer queries an empty memory namespace, which LangGraph 1.3 rejects.
+- The `memory` extra declares `orjson`, which `langmem` needs.
+- Refreshed the bundled Genie One MCP tool definitions.
+
+## [0.2.x] - Changes released after 0.2.4 (up to 0.2.23)
+
 ### Added
 
 - **`GenieAgentChatModel` streams Genie's reasoning.** The Genie Agent Mode API emits a `reasoning` output item (`content[].reasoning_text`) before and between its SQL steps; the model used to drop it on purpose. Each one now streams as a LangChain standard `{"type": "reasoning", "reasoning": "..."}` content block, in wire order with the SQL, result tables and narrative, so dao-ai's Responses layer surfaces it as a `reasoning` item (`response.reasoning_summary_text.delta`) the same way it does for Claude or GPT reasoning. **Granularity is one chunk per Genie reasoning step, not per token**: verified live, the API sends no `*.delta` or `output_item.updated` events — each item arrives complete on `output_item.added` and is repeated on `output_item.done` — so there are no finer tokens to forward. `GenieAgentMiddleware` then drops the reasoning blocks from the `AIMessage` committed to graph state. They have already streamed by then, and replayed to a downstream LLM they are rejected: verified live on a workspace, a supervisor or composer reading that history fails with `400 Expecting one non-null Summary in the ReasoningContent` (Claude) or `Invalid value: 'reasoning'` (GPT). The supervisor handback example runs end-to-end with reasoning streamed and no such error.

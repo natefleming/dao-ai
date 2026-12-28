@@ -22,7 +22,7 @@ parameters:
     default: databricks-gpt-5-4-mini
   fallback_llm:
     description: Same-class fallback serving endpoint (one generation back) the primary llm falls back to when unavailable
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   embedding_model:
     description: Embedding serving endpoint for vector search and memory
     default: databricks-gte-large-en

@@ -108,7 +108,7 @@
             }
           ],
           "default": null,
-          "description": "Advertise task state-transition history retention on the Agent Card capabilities object. None (default) auto-derives: True iff the app has a configured A2A task store backed by a database OR an orchestration checkpointer that persists task state across requests. Set explicitly to override.",
+          "description": "Deprecated: A2A protocol 1.0 Agent Card capabilities have no state-transition-history field, so this setting is ignored (a warning is logged when set). Kept so existing configs still validate.",
           "title": "State Transition History"
         },
         "provider": {
@@ -800,7 +800,7 @@
     },
     "AgentbricksMemoryToolModel": {
       "additionalProperties": false,
-      "description": "First-class long-term memory tools backed by Databricks Agents Managed Memory.\n\nWraps ``databricks_agentkit.langgraph.memory_tools`` (from the\n``databricks-agentbricks`` package), which returns two tools \u2014 ``remember``\nand ``recall`` \u2014 persisting to the Databricks Agents Managed Memory API.\nEquivalent to ``type: factory`` pointing at the wrapper, but with typed\nfields.\n\nThis is distinct from the agent's auto-attached long-term ``store`` tools:\nit is an explicit, config-selected tool the agent calls to persist and\nretrieve facts for a given ``actor``.",
+      "description": "First-class long-term memory tools backed by Databricks Agents Managed Memory.\n\nWraps ``databricks_agentkit.langgraph.memory_tools`` (from the\n``databricks-agentbricks`` package), which returns ``remember``, ``recall``,\n``forget`` and ``list_memories`` \u2014 persisting to the Databricks Agents\nManaged Memory API. ``tools`` narrows that set. Equivalent to\n``type: factory`` pointing at the wrapper, but with typed fields.\n\nThis is distinct from the agent's auto-attached long-term ``store`` tools:\nit is an explicit, config-selected tool the agent calls to persist and\nretrieve facts for the calling user (or a configured ``actor``).",
       "properties": {
         "type": {
           "const": "agentbricks_memory",
@@ -920,8 +920,43 @@
             }
           ],
           "default": null,
-          "description": "Identity that owns the memories \u2014 a single partition captured in the tool closures for the life of the built agent (NOT per request), not exposed to the model. When omitted, the ambient deploy/OBO identity is resolved. In a multi-user deployment set this per deployment to avoid co-mingling callers' memories.",
+          "description": "Identity that owns the memories, never exposed to the model. Omit it for per-user memory keyed on the verified caller (the Databricks Apps ingress identity or the Model Serving OBO user); requests without one are refused. Set it to share one memory partition across every caller of the deployment.",
           "title": "Actor"
+        },
+        "tools": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "remember",
+                  "recall",
+                  "forget",
+                  "list_memories"
+                ],
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Subset of memory tools to bind: remember, recall, forget, list_memories. When omitted, every tool the library provides is bound.",
+          "title": "Tools"
+        },
+        "allow_client_identity": {
+          "default": false,
+          "description": "With actor omitted, also accept the request's user_id / actor_id when no verified caller identity exists (for example Model Serving without OBO). Any caller can then act as any user, so enable it only when every caller is a trusted backend.",
+          "title": "Allow Client Identity",
+          "type": "boolean"
+        },
+        "create_if_missing": {
+          "default": true,
+          "description": "Create the Memory Store at deploy time when it does not exist. The deployed runtime identity is granted WRITE on it either way (when app.manage_permissions is true). Ignored when 'store' is omitted.",
+          "title": "Create If Missing",
+          "type": "boolean"
         }
       },
       "title": "AgentbricksMemoryToolModel",
@@ -2002,6 +2037,18 @@
           ],
           "default": null,
           "description": "Opt-in background agent configuration. When set, the ResponsesAgent is wrapped so that requests with background=True or custom_inputs.operation are persisted in the referenced Lakebase database. In Databricks Apps, strict Responses API routes (/v1/responses, /v1/responses/{id}, /v1/responses/{id}/cancel) are additionally exposed. See examples/18_background_agents/."
+        },
+        "durable_runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurableRuntimeModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Serve the App through the Agent Bricks DurableAgentServer: idempotent /api/invocations with streaming, background runs, event replay and crash recovery, alongside the standard /invocations route and chat UI. Databricks Apps only."
         },
         "a2a": {
           "$ref": "#/$defs/A2AModel",
@@ -4435,6 +4482,54 @@
         }
       },
       "title": "DeepAgentModel",
+      "type": "object"
+    },
+    "DurableRuntimeModel": {
+      "additionalProperties": false,
+      "description": "Serve a Databricks App through the Agent Bricks ``DurableAgentServer``.\n\nAdds the durable invocation API alongside the standard ``/invocations``\nroute and chat UI: ``POST /api/invocations`` (synchronous, ``stream: true``\nSSE, or ``background: true`` returning 202), ``GET /api/invocations/{id}``\nand ``GET /api/invocations/{id}/events?after=<cursor>`` for replay and\nreconnect. The client-supplied invocation ``id`` is an idempotency key, and\ninvocations sharing a ``session_id`` (dao-ai's ``thread_id``) run in order.\n\nWith a Lakebase ``runtime_store``, requests, events and results survive\nrestarts and redeploys, any replica can serve polling, and stale\nservice-principal work is replayed on another worker when ``recovery`` is on.\nRecovery is at-least-once: the original request is replayed, so tools with\nside effects should be idempotent, and with a persistent checkpointer the\ninterrupted user turn can appear twice in the thread history.\nOn-behalf-of-user requests are never recovered: the user's token is held only\nin memory for the first attempt (``MCP_USER_AUTH_RECOVERY_UNSUPPORTED``).\n\nWithout ``runtime_store`` the runtime keeps state in process memory (lost on\nrestart) and the App runs a single worker, so polling reaches the worker that\nholds the invocation. Use that only for development.\n\nDatabricks Apps only; Model Serving keeps the standard serving contract.",
+      "properties": {
+        "runtime_store": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatabaseModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lakebase autoscaling database holding runtime state (requests, heartbeats, events, results). Declare it under resources.databases so the App gets a postgres resource. Omit for an in-memory store (development only)."
+        },
+        "schema_name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Postgres schema the runtime tables are created in. Defaults to agentbricks_runtime_<app name>, so apps sharing a database do not collide (the schema belongs to the first identity that creates it).",
+          "title": "Schema Name"
+        },
+        "recovery": {
+          "default": true,
+          "description": "Replay interrupted service-principal invocations on another worker. Only effective with a runtime_store; on-behalf-of-user work is never recovered.",
+          "title": "Recovery",
+          "type": "boolean"
+        },
+        "allowed_origins": {
+          "description": "Exact browser origins (for example https://chat.example.com) allowed to call the durable API cross-origin. Empty disables CORS.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Origins",
+          "type": "array"
+        }
+      },
+      "title": "DurableRuntimeModel",
       "type": "object"
     },
     "Entitlement": {
@@ -8752,6 +8847,100 @@
       "title": "MemoryModel",
       "type": "object"
     },
+    "MemoryPipelineModel": {
+      "additionalProperties": false,
+      "description": "Agent Bricks \"Dreamer\" pipeline distilling a Session Store into a Memory Store.\n\nThe pipeline runs server-side: it reads conversation transcripts from the\nowning Session Store and writes long-term memory entries to ``memory_store``,\nwhich an ``agentbricks_memory`` tool can then ``recall``. dao-ai creates it at\ndeploy time (or reconciles its trigger, model and instructions when one\nalready links the same two stores).",
+      "properties": {
+        "memory_store": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompositeVariableModel"
+            },
+            {
+              "$ref": "#/$defs/EnvironmentVariableModel"
+            },
+            {
+              "$ref": "#/$defs/SecretVariableModel"
+            },
+            {
+              "$ref": "#/$defs/UnityCatalogSecretModel"
+            },
+            {
+              "$ref": "#/$defs/PrimitiveVariableModel"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "description": "Memory Store the distilled entries are written to.",
+          "title": "Memory Store"
+        },
+        "trigger": {
+          "default": "always-on",
+          "description": "When the pipeline runs: 'always-on' distills sessions continuously, 'scheduled' about every 24 hours, 'manual' only when run explicitly.",
+          "enum": [
+            "always-on",
+            "scheduled",
+            "manual"
+          ],
+          "title": "Trigger",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model serving the distillation. Omit for the service default.",
+          "title": "Model"
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Guidance on what to remember (for example 'durable user preferences only').",
+          "title": "Instructions"
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Display name for the pipeline.",
+          "title": "Display Name"
+        }
+      },
+      "required": [
+        "memory_store"
+      ],
+      "title": "MemoryPipelineModel",
+      "type": "object"
+    },
     "MemoryStoreModel": {
       "additionalProperties": false,
       "description": "Databricks Managed Agent Memory store reference (Unity-Catalog-governed).\n\nSelects the Managed Agent Memory backend for a :class:`StoreModel` (long-term\nmemory). The store is addressed by a 3-part Unity Catalog name \u2014 provide a\n``schema`` plus a short ``name``, or a fully-qualified ``name``\n(``catalog.schema.store``), following the same convention as\n:class:`TableModel` / :class:`FunctionModel`.\n\nAuthentication is inherited from :class:`IsDatabricksResource` (ambient SP,\nOBO, config PAT, config SP), so all four dao-ai auth modes work unchanged.\n\nNote: this backs LangGraph's ``BaseStore`` only. The Managed Memory API has\nno graph-state checkpoint concept, so it cannot back a checkpointer \u2014 pair it\nwith a Lakebase / Postgres / in-memory checkpointer.",
@@ -10323,6 +10512,24 @@
           ],
           "description": "Databricks Session Store name backing the checkpointer.",
           "title": "Name"
+        },
+        "create_if_missing": {
+          "default": true,
+          "description": "Create the Session Store at deploy time when it does not exist. The deployed runtime identity is granted WRITE on it either way (when app.manage_permissions is true).",
+          "title": "Create If Missing",
+          "type": "boolean"
+        },
+        "memory_pipeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryPipelineModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Distill this store's sessions into a Memory Store with a server-side Agent Bricks memory pipeline, provisioned at deploy time."
         }
       },
       "required": [

@@ -19,10 +19,9 @@ from __future__ import annotations
 from typing import Any, Callable, Literal
 
 from langchain.agents.middleware import ToolRetryMiddleware
-from langchain_core.tools import BaseTool
 from loguru import logger
 
-from dao_ai.config import BaseFunctionModel, ToolModel
+from dao_ai.config import ToolModel
 
 __all__ = [
     "ToolRetryMiddleware",
@@ -62,21 +61,14 @@ def _resolve_tools(
 
 
 def _extract_tool_names(tool_model: ToolModel) -> list[str]:
-    """Extract tool names from ToolModel, falling back to ToolModel.name."""
-    function = tool_model.function
+    """Runtime tool names for ``tool_model``, falling back to ToolModel.name.
 
-    if not isinstance(function, BaseFunctionModel):
-        return [tool_model.name]
+    Delegates to the shared ``resolve_tool_names`` so the names match the
+    tools the agent runs (including names ``create_tools`` disambiguated).
+    """
+    from dao_ai.tools import resolve_tool_names
 
-    try:
-        tool_names = [
-            tool.name
-            for tool in function.as_tools()
-            if isinstance(tool, BaseTool) and tool.name
-        ]
-        return tool_names if tool_names else [tool_model.name]
-    except Exception:
-        return [tool_model.name]
+    return resolve_tool_names(tool_model)
 
 
 def create_tool_retry_middleware(

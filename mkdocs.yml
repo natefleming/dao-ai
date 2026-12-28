@@ -98,6 +98,7 @@ nav:
     - MCP Callbacks: mcp-callbacks.md
     - A2A Protocol: a2a_protocol.md
     - Background Agents: background_agents.md
+    - Agent Bricks: agent_bricks.md
     - Auditable Tool Invocations: audit.md
     - Lakebase: lakebase.md
     - MLflow Tracing: mlflow-tracing.md

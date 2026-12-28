@@ -33,8 +33,7 @@ resources:
   models:
     # Primary LLM for agent reasoning
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4-5
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 8192
 
     # Fast LLM for pipeline components (Router, Decomposition, Reranker, Verifier)

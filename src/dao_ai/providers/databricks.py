@@ -92,6 +92,7 @@ from dao_ai.config import (
     value_of,
 )
 from dao_ai.models import get_latest_model_version
+from dao_ai.providers.agentbricks import provision_agentbricks_stores
 from dao_ai.providers.base import ServiceProvider
 from dao_ai.utils import (
     dao_ai_version,
@@ -2333,6 +2334,34 @@ class DatabricksProvider(ServiceProvider):
                     error=str(e),
                 )
 
+            # Create referenced Agent Bricks Session/Memory Stores and grant
+            # the endpoint SP WRITE (they are not serving-endpoint resources).
+            # Separate from the trace grants so a failure there doesn't skip it.
+            try:
+                provision_agentbricks_stores(
+                    self.w, str(value_of(config.app.service_principal.client_id)), config
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to provision Agent Bricks stores for Model Serving SP; "
+                    "create the stores and grant the SP WRITE manually",
+                    endpoint_name=endpoint_name,
+                    error=str(e),
+                )
+
+        if config.app.service_principal is None:
+            from dao_ai.providers.agentbricks import collect_agentbricks_stores
+
+            if collect_agentbricks_stores(config):
+                # The endpoint's auto-generated identity is not exposed by the
+                # API, so dao-ai cannot grant it on the stores.
+                logger.warning(
+                    "Agent Bricks stores are referenced but app.service_principal "
+                    "is not set; set it so dao-ai can grant WRITE on the stores, or "
+                    "grant the endpoint's identity manually",
+                    endpoint_name=endpoint_name,
+                )
+
         permissions: Sequence[dict[str, Any]] = config.app.permissions
 
         logger.debug(
@@ -3248,6 +3277,7 @@ class DatabricksProvider(ServiceProvider):
         # so a deployer without GRANT rights can skip the attempt when
         # an admin has pre-provisioned everything.
         if config.app.manage_permissions:
+            store_principal: Optional[str] = None
             try:
                 # Refresh App to pick up the assigned SP identifier.
                 fresh_app: App = self.w.apps.get(name=app_name)
@@ -3313,12 +3343,28 @@ class DatabricksProvider(ServiceProvider):
                         _grant_uc_secret_read_to_principal(
                             self.w, str(sp_id), secret_full_names
                         )
+
+                    store_principal = str(sp_id)
             except Exception as e:
                 logger.warning(
                     "Failed to grant trace-persistence privileges to App SP",
                     app_name=app_name,
                     error=str(e),
                 )
+
+            # Create referenced Agent Bricks Session/Memory Stores and grant the
+            # App SP WRITE (they are not App resource types). Separate from the
+            # trace grants so a failure there doesn't skip it.
+            if store_principal is not None:
+                try:
+                    provision_agentbricks_stores(self.w, store_principal, config)
+                except Exception as e:
+                    logger.warning(
+                        "Failed to provision Agent Bricks stores for App SP; "
+                        "create the stores and grant the SP WRITE manually",
+                        app_name=app_name,
+                        error=str(e),
+                    )
 
     def deploy_apps_agent(
         self,

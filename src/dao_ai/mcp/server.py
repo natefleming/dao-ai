@@ -13,7 +13,7 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import mlflow
 import uvicorn
@@ -21,6 +21,9 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from loguru import logger
 from mcp.server.fastmcp import FastMCP
+
+if TYPE_CHECKING:
+    from mcp.server.transport_security import TransportSecuritySettings
 
 from dao_ai._tracing import install_trace_redaction
 from dao_ai.config import AppConfig
@@ -105,6 +108,23 @@ def _configure_mlflow(config: AppConfig) -> None:
     install_trace_redaction()
 
 
+def _transport_security() -> Optional["TransportSecuritySettings"]:
+    """Host/Origin checks for the MCP endpoint.
+
+    FastMCP enables DNS-rebinding protection by default and only admits
+    ``localhost`` Host headers, which suits a server on a developer's machine.
+    In a Databricks App every request arrives through the authenticating Apps
+    ingress with the App's own hostname, so the default check rejects all
+    legitimate traffic with 421 Misdirected Request; disable it there. Local
+    runs keep FastMCP's default protection.
+    """
+    if not os.getenv("DATABRICKS_APP_NAME"):
+        return None
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+
 def build_app(config: AppConfig) -> FastAPI:
     """Build the FastAPI app with the MCP transport mounted at root."""
     server_name = server_name_for(config)
@@ -127,6 +147,7 @@ def build_app(config: AppConfig) -> FastAPI:
         server_name,
         stateless_http=not needs_stateful,
         json_response=not needs_stateful,
+        transport_security=_transport_security(),
     )
     logger.info(
         "mcp.server.transport",

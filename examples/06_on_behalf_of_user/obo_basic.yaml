@@ -66,57 +66,80 @@ resources:
       on_behalf_of_user: true
 
   # ---------------------------------------------------------------------------
-  # UC FUNCTIONS
+  # SQL WAREHOUSE (OBO)
   # ---------------------------------------------------------------------------
-  # Define UC functions that will be used by agents
-  # Set on_behalf_of_user on each FunctionModel so UC tool execution uses the end-user identity
-  functions:
-    find_product_sku: &find_product_sku
-      schema: *demo_schema
-      name: find_product_by_sku
+  # The UC functions below run through this warehouse as the end user. Calling
+  # them as `type: unity_catalog` tools under OBO needs the `databricks-connect`
+  # OAuth scope, which Databricks Apps and Model Serving do not grant to user
+  # tokens, so every call failed with "Provided OAuth token does not have
+  # required scopes: databricks-connect". A `type: sql` tool calls the same
+  # governed function and still enforces the user's EXECUTE grant.
+  warehouses:
+    obo_warehouse: &obo_warehouse
+      name: obo_warehouse
+      warehouse_id:
+        env: DATABRICKS_WAREHOUSE_ID
       on_behalf_of_user: true
 
-    find_product_upc: &find_product_upc
-      schema: *demo_schema
-      name: find_product_by_upc
-      on_behalf_of_user: true
-
-    find_inventory_sku: &find_inventory_sku
-      schema: *demo_schema
-      name: find_inventory_by_sku
-      on_behalf_of_user: true
-
-    find_inventory_upc: &find_inventory_upc
-      schema: *demo_schema
-      name: find_inventory_by_upc
-      on_behalf_of_user: true
 # =============================================================================
 # TOOLS
 # =============================================================================
-# Note: Tools inherit OBO settings from their resources (functions, Genie rooms, etc.)
-# The functions and Genie tools will automatically use the user's credentials
+# Each tool inherits OBO from its resource: the SQL tools from the warehouse,
+# the Genie tool from the Genie room. All of them run with the user's identity.
 tools:
-  # UC Functions tools - execute functions as the end user
+  # Governed UC table functions (catalog.schema.find_*), called as the end user.
   product_sku_lookup: &product_sku_lookup
     name: product_sku_lookup
     function:
-      type: unity_catalog
-      resource: *find_product_sku
+      type: sql
+      name: product_sku_lookup
+      warehouse: *obo_warehouse
+      description: "Look up product details by SKU."
+      statement: |
+        SELECT * FROM ${var.catalog}.${var.schema}.find_product_by_sku(array(:sku))
+      params:
+        - name: sku
+          type: string
+          description: "Product SKU, for example '0000062'."
   product_upc_lookup: &product_upc_lookup
     name: product_upc_lookup
     function:
-      type: unity_catalog
-      resource: *find_product_upc
+      type: sql
+      name: product_upc_lookup
+      warehouse: *obo_warehouse
+      description: "Look up product details by UPC."
+      statement: |
+        SELECT * FROM ${var.catalog}.${var.schema}.find_product_by_upc(array(:upc))
+      params:
+        - name: upc
+          type: string
+          description: "Product UPC barcode."
   inventory_sku_lookup: &inventory_sku_lookup
     name: inventory_sku_lookup
     function:
-      type: unity_catalog
-      resource: *find_inventory_sku
+      type: sql
+      name: inventory_sku_lookup
+      warehouse: *obo_warehouse
+      description: "Look up store and warehouse inventory by SKU."
+      statement: |
+        SELECT * FROM ${var.catalog}.${var.schema}.find_inventory_by_sku(array(:sku))
+      params:
+        - name: sku
+          type: string
+          description: "Product SKU."
   inventory_upc_lookup: &inventory_upc_lookup
     name: inventory_upc_lookup
     function:
-      type: unity_catalog
-      resource: *find_inventory_upc
+      type: sql
+      name: inventory_upc_lookup
+      warehouse: *obo_warehouse
+      description: "Look up store and warehouse inventory by UPC."
+      statement: |
+        SELECT * FROM ${var.catalog}.${var.schema}.find_inventory_by_upc(array(:upc))
+      params:
+        - name: upc
+          type: string
+          description: "Product UPC barcode."
 
   # Genie tool - queries execute as the end user
   retail_data_query: &retail_data_query

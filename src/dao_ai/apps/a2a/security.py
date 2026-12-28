@@ -1,10 +1,10 @@
 """Convenience constants and factories for A2A ``security_schemes``.
 
 A2A Agent Cards advertise authentication requirements through a
-``securitySchemes`` dict shaped after OpenAPI 3. dao-ai types
-``A2AModel.security_schemes`` against a2a-sdk's
-:class:`a2a.types.SecurityScheme` discriminated union so malformed schemes
-fail at config load. This module ships a validated, copy-paste-friendly
+``securitySchemes`` dict shaped after OpenAPI 3. dao-ai validates
+``A2AModel.security_schemes`` at config load through
+:func:`normalize_security_scheme`, so malformed schemes fail at config load.
+This module ships a validated, copy-paste-friendly
 library of named schemes for the most common Databricks-flavored cases.
 
 Three workspace-agnostic bearer constants are usable as-is:
@@ -53,19 +53,22 @@ smoke test against a2a-sdk's typed validators.
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Any, Optional
 
+from a2a.compat.v0_3 import types as types_v03
+from a2a.compat.v0_3.conversions import to_core_security_scheme
 from a2a.types import (
     APIKeySecurityScheme,
     AuthorizationCodeOAuthFlow,
     ClientCredentialsOAuthFlow,
     HTTPAuthSecurityScheme,
-    In,
+    MutualTlsSecurityScheme,
     OAuth2SecurityScheme,
     OAuthFlows,
     OpenIdConnectSecurityScheme,
     SecurityScheme,
 )
+from pydantic import TypeAdapter
 
 from dao_ai.utils import normalize_host
 
@@ -77,6 +80,8 @@ __all__ = [
     "OAuthFlows",
     "OpenIdConnectSecurityScheme",
     "SecurityScheme",
+    # Normalisation (used by A2AModel.security_schemes validation).
+    "normalize_security_scheme",
     # Constants.
     "BEARER_DATABRICKS_PAT",
     "BEARER_DATABRICKS_M2M",
@@ -101,6 +106,45 @@ _OBO_DESCRIPTION = (
 # Workspace-agnostic bearer schemes
 # ---------------------------------------------------------------------------
 
+
+def normalize_security_scheme(value: Any) -> SecurityScheme:
+    """Coerce a security scheme into the a2a-sdk 1.x ``SecurityScheme`` wrapper.
+
+    Accepts three input shapes:
+
+    * ``SecurityScheme`` — already wrapped; returned unchanged.
+    * A concrete scheme message (``HTTPAuthSecurityScheme``,
+      ``APIKeySecurityScheme``, ...) — wrapped in the matching oneof field.
+    * A protocol-v0.3 scheme dict, i.e. the YAML form documented on this
+      module (``type: oauth2`` / ``type: apiKey`` with ``in``). It is validated
+      against the v0.3 discriminated union and converted with the SDK's
+      ``a2a.compat.v0_3`` conversions.
+
+    Raises:
+        pydantic.ValidationError: for a malformed v0.3 dict.
+        TypeError: for any other input type.
+    """
+    if isinstance(value, SecurityScheme):
+        return value
+    if isinstance(value, HTTPAuthSecurityScheme):
+        return SecurityScheme(http_auth_security_scheme=value)
+    if isinstance(value, APIKeySecurityScheme):
+        return SecurityScheme(api_key_security_scheme=value)
+    if isinstance(value, OAuth2SecurityScheme):
+        return SecurityScheme(oauth2_security_scheme=value)
+    if isinstance(value, OpenIdConnectSecurityScheme):
+        return SecurityScheme(open_id_connect_security_scheme=value)
+    if isinstance(value, MutualTlsSecurityScheme):
+        return SecurityScheme(mtls_security_scheme=value)
+    if isinstance(value, dict):
+        legacy = TypeAdapter(types_v03.SecurityScheme).validate_python(value)
+        return to_core_security_scheme(legacy)
+    raise TypeError(
+        "A2A security scheme must be a dict (protocol v0.3 form), a "
+        f"SecurityScheme, or a concrete scheme message; got {type(value).__name__}."
+    )
+
+
 BEARER_DATABRICKS_PAT: HTTPAuthSecurityScheme = HTTPAuthSecurityScheme(
     scheme="bearer",
     bearer_format="Databricks PAT",
@@ -123,7 +167,10 @@ BEARER_DATABRICKS_M2M: HTTPAuthSecurityScheme = HTTPAuthSecurityScheme(
 
 BEARER_DATABRICKS_OBO: HTTPAuthSecurityScheme = HTTPAuthSecurityScheme(
     scheme="bearer",
-    bearer_format="Databricks OAuth (forwarded by Apps proxy via x-forwarded-access-token; OBO supported)",
+    bearer_format=(
+        "Databricks OAuth (forwarded by Apps proxy via x-forwarded-access-token; "
+        "OBO supported)"
+    ),
     description=_OBO_DESCRIPTION,
 )
 """Bearer scheme advertising On-Behalf-Of-User support via the Apps proxy."""
@@ -200,9 +247,8 @@ def api_key_header(
               name: X-API-Key
     """
     return APIKeySecurityScheme(
-        type="apiKey",
         name=name,
-        in_=In.header,
+        location="header",
         description=description or f"API key in the ``{name}`` header.",
     )
 
@@ -229,7 +275,6 @@ def oauth2_databricks_authorization_code(
     """
     base = _resolve_host(host)
     return OAuth2SecurityScheme(
-        type="oauth2",
         description="Databricks OAuth (authorization_code) — three-legged user flow.",
         flows=OAuthFlows(
             authorization_code=AuthorizationCodeOAuthFlow(
@@ -262,8 +307,9 @@ def oauth2_databricks_client_credentials(
     """
     base = _resolve_host(host)
     return OAuth2SecurityScheme(
-        type="oauth2",
-        description="Databricks OAuth (client_credentials) — service-principal M2M flow.",
+        description=(
+            "Databricks OAuth (client_credentials) — service-principal M2M flow."
+        ),
         flows=OAuthFlows(
             client_credentials=ClientCredentialsOAuthFlow(
                 token_url=f"{base}/oidc/v1/token",
@@ -299,7 +345,6 @@ def oauth2_databricks_obo(
     """
     base = _resolve_host(host)
     return OAuth2SecurityScheme(
-        type="oauth2",
         description=_OBO_DESCRIPTION,
         flows=OAuthFlows(
             authorization_code=AuthorizationCodeOAuthFlow(
@@ -328,7 +373,6 @@ def openid_connect_databricks(
     """
     base = _resolve_host(host)
     return OpenIdConnectSecurityScheme(
-        type="openIdConnect",
         open_id_connect_url=f"{base}/oidc/.well-known/openid-configuration",
         description="OpenID Connect discovery for the Databricks workspace.",
     )

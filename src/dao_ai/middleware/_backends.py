@@ -8,8 +8,9 @@ in DAO AI.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from langgraph.config import get_config
 from loguru import logger
 
 if TYPE_CHECKING:
@@ -18,8 +19,35 @@ if TYPE_CHECKING:
     from dao_ai.config import VolumePathModel
 
 __all__ = [
+    "default_store_namespace",
     "resolve_backend",
 ]
+
+
+def default_store_namespace(_runtime: Any) -> tuple[str, ...]:
+    """Namespace for a ``StoreBackend`` that matches deepagents 0.5 defaults.
+
+    deepagents 0.7 requires an explicit ``namespace`` factory, but dao-ai
+    configs written against 0.5 relied on its implicit one: files are scoped
+    under the run's ``assistant_id`` metadata when present, otherwise under
+    ``("filesystem",)``. Keeping that scoping means existing persisted files
+    stay reachable after the upgrade.
+
+    Args:
+        _runtime: The LangGraph runtime passed by ``StoreBackend``. Unused; the
+            scope comes from the run config.
+
+    Returns:
+        The namespace tuple to scope store operations under.
+    """
+    try:
+        assistant_id = get_config().get("metadata", {}).get("assistant_id")
+    except RuntimeError:
+        # Called outside a LangGraph run, so there is no assistant scope.
+        assistant_id = None
+    if assistant_id:
+        return (assistant_id, "filesystem")
+    return ("filesystem",)
 
 
 def resolve_backend(
@@ -27,22 +55,23 @@ def resolve_backend(
     root_dir: str | None = None,
     volume_path: str | VolumePathModel | None = None,
     virtual_mode: bool = False,
-) -> BackendProtocol | type[BackendProtocol]:
+) -> BackendProtocol:
     """
-    Resolve a backend type string to a Deep Agents backend instance or
-    factory.
+    Resolve a backend type string to a Deep Agents backend instance.
 
     This utility maps simple string identifiers to the corresponding
-    deepagents backend classes, making it easy to configure backends via
-    YAML.
+    deepagents backend instances, making it easy to configure backends via
+    YAML. deepagents 0.7 removed backend factories, so every value returned
+    here is an initialized ``BackendProtocol``.
 
     Args:
         backend_type: The type of backend to create. One of:
             - ``"state"`` (default): Ephemeral storage in LangGraph state.
-              Returns the ``StateBackend`` class (used as a factory).
+              Returns a ``StateBackend`` instance.
             - ``"filesystem"``: Real filesystem backend. Requires
               ``root_dir``.
-            - ``"store"``: Persistent storage via LangGraph Store.
+            - ``"store"``: Persistent storage via LangGraph Store, scoped by
+              :func:`default_store_namespace`.
             - ``"volume"``: Databricks Unity Catalog Volume backend.
               Requires ``volume_path``.
         root_dir: Root directory for filesystem backend. Required when
@@ -70,8 +99,7 @@ def resolve_backend(
             with ``root_dir`` set".
 
     Returns:
-        A backend instance or factory callable compatible with deepagents
-        middleware.
+        An initialized backend instance compatible with deepagents middleware.
 
     Raises:
         ValueError: If backend_type is not recognized, or if required
@@ -101,7 +129,7 @@ def resolve_backend(
 
     if backend_type == "state":
         logger.debug("Resolving backend", backend_type=backend_type)
-        return StateBackend
+        return StateBackend()
 
     if backend_type == "filesystem":
         if root_dir is None:
@@ -116,20 +144,20 @@ def resolve_backend(
             virtual_mode=virtual_mode,
         )
         # ``virtual_mode`` is always stated, never left to deepagents' default:
-        # that default flipped to True in 0.7.0, which reinterprets an absolute
-        # path as a *virtual* one anchored at ``root_dir`` (leading slash
-        # stripped, remainder joined underneath) and rejects anything landing
-        # outside it. Since ``deepagents>=0.5.7`` is allowed, an implicit default
-        # would change behaviour on upgrade. The *value* is the caller's call:
-        # dao-ai's skill and instruction-file resolvers hand this backend real
-        # host paths (a config dir, an mlflow ``code`` dir, a ``/Volumes`` mount)
-        # and need False, while agent-facing file tools want the confinement
-        # True brings. See the ``virtual_mode`` arg docs above.
+        # deepagents changed that default from False to True in 0.7.0, which
+        # reinterprets an absolute path as a *virtual* one anchored at
+        # ``root_dir`` (leading slash stripped, remainder joined underneath) and
+        # rejects anything landing outside it. Passing it explicitly keeps the
+        # choice visible here instead of inherited. The *value* is the caller's
+        # call: dao-ai's skill and instruction-file resolvers hand this backend
+        # real host paths (a config dir, an mlflow ``code`` dir, a ``/Volumes``
+        # mount) and need False, while agent-facing file tools want the
+        # confinement True brings. See the ``virtual_mode`` arg docs above.
         return FilesystemBackend(root_dir=root_dir, virtual_mode=virtual_mode)
 
     if backend_type == "store":
         logger.debug("Resolving backend", backend_type=backend_type)
-        return StoreBackend
+        return StoreBackend(namespace=default_store_namespace)
 
     if backend_type == "volume":
         from dao_ai.middleware.backends.volume import (

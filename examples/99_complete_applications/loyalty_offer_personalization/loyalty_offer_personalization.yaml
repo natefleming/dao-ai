@@ -53,7 +53,7 @@ parameters:
     default: databricks-gpt-5-4-mini
   fallback_llm:
     description: Fallback chat serving endpoint when the primary llm is unavailable
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   embedding_model:
     description: Embedding serving endpoint for vector search and memory store
     default: databricks-gte-large-en

@@ -107,20 +107,41 @@ class TestBackendResolution:
     """Tests for the shared backend resolution utility."""
 
     def test_resolve_state_backend(self) -> None:
-        """Test resolving the state backend."""
+        """deepagents 0.7 takes backend instances, not classes or factories."""
         from deepagents.backends import StateBackend
 
         from dao_ai.middleware._backends import resolve_backend
 
         backend = resolve_backend("state")
-        assert backend is StateBackend
+        assert isinstance(backend, StateBackend)
 
     def test_resolve_store_backend(self) -> None:
-        """Test resolving the store backend."""
-        from dao_ai.middleware._backends import resolve_backend
+        """The store backend is an instance scoped by the store namespace."""
+        from deepagents.backends import StoreBackend
+
+        from dao_ai.middleware._backends import default_store_namespace, resolve_backend
 
         backend = resolve_backend("store")
-        assert backend is not None
+        assert isinstance(backend, StoreBackend)
+        assert backend._namespace is default_store_namespace
+
+    def test_default_store_namespace_outside_a_run(self) -> None:
+        """Outside a LangGraph run there is no assistant scope to apply."""
+        from dao_ai.middleware._backends import default_store_namespace
+
+        assert default_store_namespace(None) == ("filesystem",)
+
+    def test_default_store_namespace_scopes_by_assistant_id(self) -> None:
+        """Matches deepagents 0.5: files live under the assistant_id when present."""
+        from unittest.mock import patch
+
+        from dao_ai.middleware._backends import default_store_namespace
+
+        with patch(
+            "dao_ai.middleware._backends.get_config",
+            return_value={"metadata": {"assistant_id": "agent-1"}},
+        ):
+            assert default_store_namespace(None) == ("agent-1", "filesystem")
 
     def test_resolve_filesystem_backend(self) -> None:
         """Test resolving the filesystem backend."""
@@ -594,6 +615,52 @@ class TestDeepSummarizationMiddleware:
             truncate_args_max_length=1000,
         )
         assert middleware is not None
+
+    def test_history_prefix_default_keeps_bare_backend(self) -> None:
+        """The default prefix maps to artifacts_root "/", so no wrapper is added."""
+        from dao_ai.middleware.summarization import _artifacts_root_for_history_prefix
+
+        assert _artifacts_root_for_history_prefix("/conversation_history") == "/"
+
+    def test_history_prefix_maps_to_artifacts_root(self) -> None:
+        """A prefix ending in /conversation_history keeps its files where they were."""
+        from dao_ai.middleware.summarization import _artifacts_root_for_history_prefix
+
+        assert (
+            _artifacts_root_for_history_prefix("/team-a/conversation_history")
+            == "/team-a"
+        )
+
+    def test_history_prefix_unrepresentable_raises(self) -> None:
+        """A prefix deepagents 0.7 cannot place raises instead of rerouting silently."""
+        from dao_ai.middleware.summarization import _artifacts_root_for_history_prefix
+
+        with pytest.raises(ValueError, match="cannot be honored"):
+            _artifacts_root_for_history_prefix("/history")
+
+    def test_custom_history_prefix_wraps_backend_with_artifacts_root(self) -> None:
+        """The mapped root reaches the summarization backend as a CompositeBackend."""
+        from unittest.mock import patch
+
+        from deepagents.backends import CompositeBackend
+
+        from dao_ai.middleware.summarization import (
+            create_deep_summarization_middleware,
+        )
+
+        with patch(
+            "deepagents.middleware.summarization.SummarizationMiddleware.__init__",
+            return_value=None,
+        ) as init:
+            create_deep_summarization_middleware(
+                model="openai:gpt-4o-mini",
+                trigger=("tokens", 100000),
+                history_path_prefix="/team-a/conversation_history",
+            )
+
+        backend = init.call_args.kwargs["backend"]
+        assert isinstance(backend, CompositeBackend)
+        assert backend.artifacts_root == "/team-a"
 
     def test_import_from_init(self) -> None:
         """Test importable from dao_ai.middleware."""

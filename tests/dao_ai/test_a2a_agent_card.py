@@ -31,6 +31,24 @@ from dao_ai.config import (
 )
 
 
+def _rpc_url(card) -> str:
+    """The JSON-RPC URL advertised on the card's primary (1.0) interface."""
+    return card.supported_interfaces[0].url
+
+
+def _scheme_names(card) -> list[str]:
+    return list(card.security_schemes.keys())
+
+
+def _requirement_schemes(card) -> dict[str, list[str]]:
+    """Map each security requirement's scheme name to its scope list."""
+    return {
+        name: list(scopes.list)
+        for req in card.security_requirements
+        for name, scopes in req.schemes.items()
+    }
+
+
 def _minimal_config(
     *,
     a2a: A2AModel | None = None,
@@ -86,12 +104,9 @@ def test_agent_card_basic_fields():
     card = build_agent_card(cfg)
     assert card.name == "dao-ai-test"
     assert card.description == "a sporting goods agent"
-    assert card.url.endswith(DEFAULT_A2A_RPC_PATH)
+    assert _rpc_url(card).endswith(DEFAULT_A2A_RPC_PATH)
     assert card.version  # dao-ai version string
     assert card.capabilities.streaming is True
-    # Default config has no A2A task store database → no persisted task
-    # state-transition history is retained.
-    assert card.capabilities.state_transition_history is False
     assert card.capabilities.push_notifications is False
     assert card.default_input_modes == ["text/plain", "application/json"]
     assert card.default_output_modes == ["text/plain", "application/json"]
@@ -122,6 +137,18 @@ def test_agent_card_skills_default_to_sub_agents():
 
 
 @pytest.mark.unit
+def test_agent_card_advertises_v1_and_v03_interfaces_at_same_url():
+    """1.0 is primary; 0.3 is advertised so legacy clients can discover the RPC URL."""
+    cfg = _minimal_config()
+    card = build_agent_card(cfg)
+    versions = [
+        (i.protocol_binding, i.protocol_version) for i in card.supported_interfaces
+    ]
+    assert versions == [("JSONRPC", "1.0"), ("JSONRPC", "0.3")]
+    assert {i.url for i in card.supported_interfaces} == {_rpc_url(card)}
+
+
+@pytest.mark.unit
 def test_agent_card_skills_explicit_override():
     """``a2a.skills`` wins over auto-derivation."""
     custom = A2AModel(
@@ -142,8 +169,8 @@ def test_agent_card_security_default_bearer():
     card = build_agent_card(cfg)
     assert card.security_schemes is not None
     assert list(card.security_schemes.keys()) == ["bearer"]
-    bearer = card.security_schemes["bearer"].root
-    assert bearer.type == "http"
+    assert card.security_schemes["bearer"].HasField("http_auth_security_scheme")
+    bearer = card.security_schemes["bearer"].http_auth_security_scheme
     assert bearer.scheme == "bearer"
     assert "PAT" in (bearer.bearer_format or "") or "M2M" in (
         bearer.bearer_format or ""
@@ -167,15 +194,14 @@ def _mocked_workspace_client(host: str = "https://test.cloud.databricks.com"):
 
 @pytest.mark.unit
 def test_agent_card_security_obo_hint():
-    """With ``a2a.on_behalf_of_user=True`` → Agent Card emits oauth2 + bearer schemes."""
+    """With ``a2a.on_behalf_of_user=True`` the card emits oauth2 + bearer schemes."""
     with _mocked_workspace_client():
         cfg = _minimal_config(a2a=A2AModel(on_behalf_of_user=True))
         card = build_agent_card(cfg)
     assert set(card.security_schemes.keys()) == {"oauth2", "bearer"}
-    bearer = card.security_schemes["bearer"].root
+    bearer = card.security_schemes["bearer"].http_auth_security_scheme
     assert "OBO" in (bearer.bearer_format or "")
-    oauth2 = card.security_schemes["oauth2"].root
-    assert oauth2.type == "oauth2"
+    oauth2 = card.security_schemes["oauth2"].oauth2_security_scheme
     flow = oauth2.flows.authorization_code
     assert flow is not None
     assert "user_impersonation" in flow.scopes
@@ -216,7 +242,7 @@ def test_obo_explicit_false_suppresses_resource_derivation():
     cfg = _minimal_config(agents=agents, a2a=A2AModel(on_behalf_of_user=False))
     card = build_agent_card(cfg)
     assert list(card.security_schemes.keys()) == ["bearer"]
-    bearer = card.security_schemes["bearer"].root
+    bearer = card.security_schemes["bearer"].http_auth_security_scheme
     assert "PAT" in (bearer.bearer_format or "") or "M2M" in (
         bearer.bearer_format or ""
     )
@@ -224,7 +250,7 @@ def test_obo_explicit_false_suppresses_resource_derivation():
 
 @pytest.mark.unit
 def test_obo_fallback_to_bearer_only_when_host_unresolvable(monkeypatch):
-    """When OBO is on but no host resolves, fall back to bearer-only with OBO description."""
+    """OBO on but no host resolvable: fall back to bearer-only with OBO description."""
     monkeypatch.delenv("DATABRICKS_HOST", raising=False)
     from unittest.mock import patch as mock_patch
 
@@ -235,7 +261,7 @@ def test_obo_fallback_to_bearer_only_when_host_unresolvable(monkeypatch):
         cfg = _minimal_config(a2a=A2AModel(on_behalf_of_user=True))
         card = build_agent_card(cfg)
     assert list(card.security_schemes.keys()) == ["bearer"]
-    bearer = card.security_schemes["bearer"].root
+    bearer = card.security_schemes["bearer"].http_auth_security_scheme
     assert "OBO" in (bearer.bearer_format or "")
 
 
@@ -265,20 +291,22 @@ def test_agent_card_security_schemes_typed_construction():
         description="custom",
     )
     typed_api_key = APIKeySecurityScheme(
-        type="apiKey",
         name="X-Custom-Key",
-        **{"in": "header"},
+        location="header",
     )
     custom = A2AModel(
         security_schemes={
-            "bearer": SecurityScheme(typed_bearer),
-            "api_key": SecurityScheme(typed_api_key),
+            "bearer": SecurityScheme(http_auth_security_scheme=typed_bearer),
+            "api_key": SecurityScheme(api_key_security_scheme=typed_api_key),
         }
     )
     cfg = _minimal_config(a2a=custom)
     card = build_agent_card(cfg)
     assert set(card.security_schemes.keys()) == {"bearer", "api_key"}
-    assert card.security_schemes["bearer"].root.bearer_format == "Custom Bearer"
+    assert (
+        card.security_schemes["bearer"].http_auth_security_scheme.bearer_format
+        == "Custom Bearer"
+    )
 
 
 @pytest.mark.unit
@@ -299,7 +327,7 @@ def test_agent_card_url_from_env(monkeypatch):
     monkeypatch.setenv("DATABRICKS_APP_URL", "https://app.example.com")
     cfg = _minimal_config()
     card = build_agent_card(cfg)
-    assert card.url == "https://app.example.com/a2a"
+    assert _rpc_url(card) == "https://app.example.com/a2a"
 
 
 @pytest.mark.unit
@@ -308,7 +336,7 @@ def test_agent_card_url_explicit_override_wins(monkeypatch):
     monkeypatch.setenv("DATABRICKS_APP_URL", "https://app.example.com")
     cfg = _minimal_config(a2a=A2AModel(server_url="https://override.example.com/a2a"))
     card = build_agent_card(cfg)
-    assert card.url == "https://override.example.com/a2a"
+    assert _rpc_url(card) == "https://override.example.com/a2a"
 
 
 @pytest.mark.unit
@@ -317,12 +345,12 @@ def test_agent_card_url_falls_back_to_relative(monkeypatch):
     monkeypatch.delenv("DATABRICKS_APP_URL", raising=False)
     cfg = _minimal_config()
     card = build_agent_card(cfg)
-    assert card.url == DEFAULT_A2A_RPC_PATH
+    assert _rpc_url(card) == DEFAULT_A2A_RPC_PATH
 
 
 @pytest.mark.unit
 def test_agent_card_security_requirement_lists_schemes():
-    """``security`` array has one OR-alternative per declared scheme (OpenAPI 3 semantics).
+    """``security`` has one OR-alternative per declared scheme (OpenAPI 3 semantics).
 
     Each entry maps a single scheme to its required scope list. Non-OAuth2
     schemes get an empty list (no scopes required).
@@ -335,14 +363,12 @@ def test_agent_card_security_requirement_lists_schemes():
     )
     cfg = _minimal_config(a2a=custom)
     card = build_agent_card(cfg)
-    assert card.security is not None
+    assert len(card.security_requirements) > 0
     # One requirement object per scheme (OR-of-AND form).
-    keys = [list(r.keys())[0] for r in card.security]
+    keys = [list(r.schemes.keys())[0] for r in card.security_requirements]
     assert sorted(keys) == ["api_key", "bearer"]
     # Neither scheme is OAuth2 → all scope lists empty.
-    for req in card.security:
-        for scopes in req.values():
-            assert scopes == []
+    assert all(scopes == [] for scopes in _requirement_schemes(card).values())
 
 
 @pytest.mark.unit
@@ -351,17 +377,16 @@ def test_agent_card_security_obo_lists_user_impersonation_scope():
     with _mocked_workspace_client():
         cfg = _minimal_config(a2a=A2AModel(on_behalf_of_user=True))
         card = build_agent_card(cfg)
-    assert card.security is not None
     # Two requirements: one per scheme.
-    assert len(card.security) == 2
-    by_scheme = {list(r.keys())[0]: list(r.values())[0] for r in card.security}
+    assert len(card.security_requirements) == 2
+    by_scheme = _requirement_schemes(card)
     assert by_scheme["oauth2"] == ["user_impersonation"]
     assert by_scheme["bearer"] == []
 
 
 @pytest.mark.unit
 def test_agent_card_provider_and_docs_flow_through():
-    """``provider``, ``documentation_url``, ``icon_url`` on A2AModel surface on the card."""
+    """``provider``, ``documentation_url``, ``icon_url`` surface on the card."""
     cfg = _minimal_config(
         a2a=A2AModel(
             provider=ProviderModel(
@@ -387,18 +412,20 @@ def test_agent_card_capability_overrides():
         a2a=A2AModel(
             streaming=False,
             push_notifications=True,
-            state_transition_history=True,
         )
     )
     card = build_agent_card(cfg)
     assert card.capabilities.streaming is False
     assert card.capabilities.push_notifications is True
-    assert card.capabilities.state_transition_history is True
 
 
 @pytest.mark.unit
-def test_agent_card_state_transition_history_auto_derived_from_task_store():
-    """STH auto-derives True when the A2A task store has a database configured."""
+def test_agent_card_builds_with_database_task_store():
+    """A database-backed task store does not change the advertised capabilities.
+
+    ``state_transition_history`` has no field in the a2a-sdk 1.x
+    ``AgentCapabilities``, so it is not advertised.
+    """
     cfg = _minimal_config(
         a2a=A2AModel(
             task_store=A2ATaskStoreModel(
@@ -407,12 +434,15 @@ def test_agent_card_state_transition_history_auto_derived_from_task_store():
         )
     )
     card = build_agent_card(cfg)
-    assert card.capabilities.state_transition_history is True
+    assert card.capabilities.streaming is True
+    assert not card.capabilities.DESCRIPTOR.fields_by_name.get(
+        "state_transition_history"
+    )
 
 
 @pytest.mark.unit
 def test_agent_card_skill_description_trims_trailing_whitespace():
-    """YAML ``>`` block-folded descriptions land on the card without trailing newlines."""
+    """YAML ``>`` block-folded descriptions land without trailing newlines."""
     agents = [
         AgentModel(
             name="greeter",

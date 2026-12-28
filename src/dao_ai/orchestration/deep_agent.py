@@ -40,6 +40,7 @@ from dao_ai.config import (
     SubAgentModel,
     ToolModel,
 )
+from dao_ai.middleware._backends import default_store_namespace
 from dao_ai.middleware.core import create_factory_middleware
 from dao_ai.middleware.human_in_the_loop import _config_to_interrupt_on_entry
 from dao_ai.orchestration import (
@@ -278,6 +279,13 @@ def _resolve_backend(
         )
     module = importlib.import_module(module_name)
     factory = getattr(module, attr)
+    args: dict[str, Any] = dict(spec.args)
+    from deepagents.backends import StoreBackend
+
+    if factory is StoreBackend and "namespace" not in args:
+        # deepagents 0.7 requires a namespace factory; 0.5 configs without one
+        # relied on its implicit scoping, which default_store_namespace keeps.
+        args["namespace"] = default_store_namespace
     if attr == "FilesystemBackend" and "virtual_mode" not in spec.args:
         logger.warning(
             "backend declares FilesystemBackend without virtual_mode, so the "
@@ -290,7 +298,7 @@ def _resolve_backend(
             backend=spec.name,
             args=sorted(spec.args),
         )
-    return factory(**spec.args) if spec.args else factory()
+    return factory(**args) if args else factory()
 
 
 def _agent_to_subagent(agent: AgentModel, config: AppConfig) -> DeepAgentsSubAgent:

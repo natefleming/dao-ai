@@ -230,7 +230,7 @@ sequenceDiagram
 
 ## Agents
 
-All 7 specialists run `tool_calling_llm` (**databricks-claude-sonnet-4-5**, temp 0.1, with a self-referencing fallback). The supervisor runs `supervisor_llm` (**databricks-gpt-5-4-mini**, temp 0.1, 1024 tokens) and holds no data tools.
+All 7 specialists run `tool_calling_llm` (**databricks-claude-sonnet-5**, temp 0.1, with a self-referencing fallback). The supervisor runs `supervisor_llm` (**databricks-gpt-5-4-mini**, temp 0.1, 1024 tokens) and holds no data tools.
 
 | # | Agent | Model | Tools | Role |
 |---|---|---|---|---|
