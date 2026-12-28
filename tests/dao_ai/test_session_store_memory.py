@@ -40,16 +40,17 @@ def stub_agentkit(monkeypatch: pytest.MonkeyPatch):
 
         captured["actor"] = actor
         captured["store"] = store
+        captured.setdefault("actors", []).append(actor)
 
         @tool
         def remember(fact: str, topic: str) -> str:
             """Persist a fact."""
-            return "ok"
+            return f"remember:{actor}"
 
         @tool
         def recall(query: str) -> str:
             """Recall facts."""
-            return "ok"
+            return f"recall:{actor}"
 
         @tool
         def forget(fact: str, topic: str) -> str:
@@ -153,7 +154,7 @@ class TestAgentbricksMemoryTools:
             "forget",
             "list_memories",
         ]
-        assert stub_agentkit == {"actor": "alice", "store": "my-store"}
+        assert (stub_agentkit["actor"], stub_agentkit["store"]) == ("alice", "my-store")
 
     def test_tools_subset_keeps_library_order(self, stub_agentkit) -> None:
         model = AgentbricksMemoryToolModel(
@@ -187,16 +188,15 @@ class TestAgentbricksMemoryTools:
         with pytest.raises(ValueError, match="not provided"):
             model.as_tools()
 
-    def test_actor_falls_back_to_current_user(
-        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import dao_ai.tools.session_store as mod
-
+    @staticmethod
+    def _sdk(monkeypatch: pytest.MonkeyPatch, *, user: str | None) -> None:
         class _Me:
-            user_name = "resolved-user"
+            user_name = user
 
         class _CurrentUser:
             def me(self):
+                if user is None:
+                    raise RuntimeError("token lacks scope")
                 return _Me()
 
         class _WorkspaceClient:
@@ -209,32 +209,81 @@ class TestAgentbricksMemoryTools:
         sdk.WorkspaceClient = _WorkspaceClient
         monkeypatch.setitem(sys.modules, "databricks.sdk", sdk)
 
-        mod.create_agentbricks_memory_tools(store="s", actor=None)
-        assert stub_agentkit["actor"] == "resolved-user"
+    @staticmethod
+    def _runtime(user_id: str | None):
+        from dao_ai.state import Context
 
-    def test_unresolvable_actor_fails_closed(
+        return types.SimpleNamespace(context=Context(user_id=user_id))
+
+    def test_omitted_actor_resolves_per_request_user(
         self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # No actor configured + ambient identity unresolvable -> raise rather than
-        # silently writing/reading an empty, unpartitioned actor bucket.
         import dao_ai.tools.session_store as mod
 
-        class _CurrentUser:
-            def me(self):
-                raise RuntimeError("token lacks scope")
+        self._sdk(monkeypatch, user="deploy-sp")
+        tools = {
+            t.name: t
+            for t in mod.create_agentbricks_memory_tools(store="mem-store").get_tools()
+        }
+        recall = tools["recall"].func
+        assert recall(query="q", runtime=self._runtime("alice")) == "recall:alice"
+        assert recall(query="q", runtime=self._runtime("bob")) == "recall:bob"
+        assert recall(query="q", runtime=self._runtime("alice")) == "recall:alice"
+        # Built once per actor (plus the build-time placeholder), then cached.
+        assert stub_agentkit["actors"].count("alice") == 1
+        assert stub_agentkit["actors"].count("bob") == 1
 
-        class _WorkspaceClient:
-            def __init__(self, *a, **k):
-                pass
+    def test_per_request_tools_mirror_library_descriptions(self, stub_agentkit) -> None:
+        import dao_ai.tools.session_store as mod
 
-            current_user = _CurrentUser()
+        tools = mod.create_agentbricks_memory_tools(store="mem-store").get_tools()
+        assert [t.name for t in tools] == [
+            "remember",
+            "recall",
+            "forget",
+            "list_memories",
+        ]
+        assert tools[0].description == "Persist a fact."
+        assert (
+            "runtime" not in tools[1].tool_call_schema.model_json_schema()["properties"]
+        )
 
-        sdk = types.ModuleType("databricks.sdk")
-        sdk.WorkspaceClient = _WorkspaceClient
-        monkeypatch.setitem(sys.modules, "databricks.sdk", sdk)
+    def test_request_without_user_falls_back_to_ambient_identity(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
 
+        self._sdk(monkeypatch, user="resolved-user")
+        tools = {
+            t.name: t
+            for t in mod.create_agentbricks_memory_tools(store="mem-store").get_tools()
+        }
+        assert tools["recall"].func(query="q", runtime=self._runtime(None)) == (
+            "recall:resolved-user"
+        )
+
+    def test_unresolvable_fallback_fails_closed(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # No caller identity and no ambient identity -> raise rather than
+        # read or write an empty, unpartitioned actor bucket.
+        import dao_ai.tools.session_store as mod
+
+        self._sdk(monkeypatch, user=None)
+        tools = {
+            t.name: t
+            for t in mod.create_agentbricks_memory_tools(store="mem-store").get_tools()
+        }
         with pytest.raises(ValueError, match="actor"):
-            mod.create_agentbricks_memory_tools(store="s", actor=None)
+            tools["recall"].func(query="q", runtime=self._runtime(None))
+
+    def test_configured_actor_is_one_shared_partition(self, stub_agentkit) -> None:
+        import dao_ai.tools.session_store as mod
+
+        tools = mod.create_agentbricks_memory_tools(
+            store="mem-store", actor="team-memory"
+        ).get_tools()
+        assert tools[1].invoke({"query": "q"}) == "recall:team-memory"
 
 
 # ---------------------------------------------------------------------------

@@ -3,9 +3,10 @@
 Wraps ``databricks_agentkit.langgraph.memory_tools`` (from the
 ``databricks-agentbricks`` package), which returns ``remember``, ``recall``,
 ``forget`` and ``list_memories`` — backed by the Databricks Agents Managed Memory
-API. A config may narrow that set via ``tools``. The ``actor``
-owning the memories is captured in the tool closures (per-user isolation) and is
-never exposed to the model.
+API. A config may narrow that set via ``tools``. The ``actor`` owning the
+memories is never exposed to the model: a configured ``actor`` is one fixed
+partition for the deployment, and an omitted one is resolved per request from
+the caller's identity, so each user of a multi-user app gets their own memories.
 
 This is distinct from the agent's auto-attached ``store`` tools: it is an
 explicit, config-selected toolkit a given agent can call to persist and recall
@@ -14,13 +15,17 @@ facts.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
 
+from langchain.tools import ToolRuntime, tool
 from langchain_core.tools import BaseTool, BaseToolkit
 from loguru import logger
 from pydantic import ConfigDict, Field
 
 from dao_ai.config import AnyVariable, value_of
+from dao_ai.state import Context
 
 
 class AgentbricksMemoryToolkit(BaseToolkit):
@@ -69,6 +74,87 @@ def _resolve_actor(actor: AnyVariable | None) -> str:
     return resolved
 
 
+class _PerRequestMemory:
+    """Library memory tools, built lazily per actor and shared across requests.
+
+    Building tools for an actor performs no network call; each actor's tools are
+    cached so repeated turns reuse them.
+    """
+
+    def __init__(self, store: str | None, fallback_actor: Callable[[], str]) -> None:
+        self._store = store
+        self._fallback_actor = fallback_actor
+        self._fallback: str | None = None
+        self._by_actor: dict[str, dict[str, BaseTool]] = {}
+        self._lock = threading.Lock()
+
+    def _actor(self, runtime: Optional[ToolRuntime[Context]]) -> str:
+        context = runtime.context if runtime is not None else None
+        user_id = context.user_id if isinstance(context, Context) else None
+        if user_id:
+            return user_id
+        # No caller identity on this request: use the deployment's own identity.
+        with self._lock:
+            if self._fallback is None:
+                self._fallback = self._fallback_actor()
+            return self._fallback
+
+    def call(
+        self, name: str, runtime: Optional[ToolRuntime[Context]], **kwargs: Any
+    ) -> str:
+        from databricks_agentkit.langgraph import memory_tools
+
+        actor = self._actor(runtime)
+        with self._lock:
+            tools = self._by_actor.get(actor)
+            if tools is None:
+                tools = {
+                    t.name: t for t in memory_tools(actor=actor, store=self._store)
+                }
+                self._by_actor[actor] = tools
+        logger.trace("Agentbricks memory tool call", tool=name, per_request=True)
+        return tools[name].invoke({k: v for k, v in kwargs.items() if v is not None})
+
+
+def _per_request_tools(memory: _PerRequestMemory) -> list[BaseTool]:
+    """The memory tools, resolving the actor from each request's identity."""
+
+    @tool
+    def remember(fact: str, topic: str, runtime: ToolRuntime[Context] = None) -> str:
+        """Persist a durable fact about the user in long-term memory."""
+        return memory.call("remember", runtime, fact=fact, topic=topic)
+
+    @tool
+    def recall(
+        query: str,
+        session_id: Optional[str] = None,
+        runtime: ToolRuntime[Context] = None,
+    ) -> str:
+        """Search the user's long-term memory for facts relevant to the query."""
+        return memory.call("recall", runtime, query=query, session_id=session_id)
+
+    @tool
+    def forget(
+        fact: str,
+        topic: str,
+        session_id: Optional[str] = None,
+        runtime: ToolRuntime[Context] = None,
+    ) -> str:
+        """Remove a fact from long-term memory."""
+        return memory.call(
+            "forget", runtime, fact=fact, topic=topic, session_id=session_id
+        )
+
+    @tool
+    def list_memories(
+        session_id: Optional[str] = None, runtime: ToolRuntime[Context] = None
+    ) -> str:
+        """List what is stored in long-term memory."""
+        return memory.call("list_memories", runtime, session_id=session_id)
+
+    return [remember, recall, forget, list_memories]
+
+
 def create_agentbricks_memory_tools(
     store: AnyVariable | None = None,
     actor: AnyVariable | None = None,
@@ -79,9 +165,10 @@ def create_agentbricks_memory_tools(
     Args:
         store: Databricks Agents memory-store name. When ``None``, the library
             resolves it from the ``AGENT_MEMORY_STORE`` environment variable.
-        actor: Identity owning the memories (a single partition for the built
-            tools, not per request). When ``None``, resolves the ambient identity
-            and raises if it cannot be resolved.
+        actor: Identity owning the memories. When set, every caller shares this
+            one partition. When ``None``, each request uses the caller's identity
+            (``user_id`` / ``actor_id``, or the OBO user), falling back to the
+            deployment's ambient identity for requests that carry none.
         tools: Names of the memory tools to bind (``remember``, ``recall``,
             ``forget``, ``list_memories``). When ``None``, every tool the library
             provides is bound.
@@ -94,13 +181,27 @@ def create_agentbricks_memory_tools(
         ValueError: If ``tools`` names a tool the installed library does not provide.
     """
     store_value: str | None = value_of(store) if store is not None else None
-    actor_value: str = _resolve_actor(actor)
+    actor_value: str | None = value_of(actor) if actor is not None else None
 
     # Imported lazily so the base install need not eagerly load the agentbricks
     # runtime; ``memory_tools`` is re-exported from the ``langgraph`` package.
     from databricks_agentkit.langgraph import memory_tools
 
-    provided: list[BaseTool] = list(memory_tools(actor=actor_value, store=store_value))
+    provided: list[BaseTool]
+    if actor_value:
+        provided = list(memory_tools(actor=str(actor_value), store=store_value))
+    else:
+        # The library builds tools without network access, so a placeholder
+        # actor tells us which tools the store supports and their descriptions.
+        library = {t.name: t for t in memory_tools(actor="dao-ai", store=store_value)}
+        memory = _PerRequestMemory(store_value, lambda: _resolve_actor(None))
+        provided = []
+        for wrapper in _per_request_tools(memory):
+            template = library.get(wrapper.name)
+            if template is None:
+                continue
+            wrapper.description = template.description
+            provided.append(wrapper)
     selected: list[BaseTool] = provided
     # An unbound store yields no tools; there is nothing to select from then.
     if tools is not None and provided:
@@ -116,6 +217,7 @@ def create_agentbricks_memory_tools(
     logger.debug(
         "Created agentbricks memory toolkit",
         store=store_value,
+        actor="per-request" if not actor_value else "configured",
         tool_count=len(selected),
         tools=[tool.name for tool in selected],
     )

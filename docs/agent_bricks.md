@@ -38,13 +38,16 @@ tools:
     function:
       type: agentbricks_memory
       store: my-agent-memory
-      actor: ${var.memory_actor}     # memory partition; defaults to the runtime identity
       tools: [remember, recall]      # optional subset; omit to bind all four
+      # actor: team-memory           # optional: one partition shared by all callers
 ```
 
 `remember` stores a fact, `recall` searches (BM25 full text), `forget` removes a
-fact, and `list_memories` lists what is stored. The `actor` is fixed for the life
-of the built agent, so set it per deployment in multi-user apps.
+fact, and `list_memories` lists what is stored. Memories belong to an *actor*.
+With `actor` omitted, each request uses the caller's identity (`user_id` /
+`actor_id`, or the OBO user), so every user of a multi-user app has their own
+memories; a request with no identity falls back to the deployment's identity.
+Setting `actor` makes one partition that every caller shares.
 
 ## Memory distillation pipeline
 

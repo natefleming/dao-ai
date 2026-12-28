@@ -800,7 +800,7 @@
     },
     "AgentbricksMemoryToolModel": {
       "additionalProperties": false,
-      "description": "First-class long-term memory tools backed by Databricks Agents Managed Memory.\n\nWraps ``databricks_agentkit.langgraph.memory_tools`` (from the\n``databricks-agentbricks`` package), which returns ``remember``, ``recall``,\n``forget`` and ``list_memories`` \u2014 persisting to the Databricks Agents\nManaged Memory API. ``tools`` narrows that set. Equivalent to\n``type: factory`` pointing at the wrapper, but with typed fields.\n\nThis is distinct from the agent's auto-attached long-term ``store`` tools:\nit is an explicit, config-selected tool the agent calls to persist and\nretrieve facts for a given ``actor``.",
+      "description": "First-class long-term memory tools backed by Databricks Agents Managed Memory.\n\nWraps ``databricks_agentkit.langgraph.memory_tools`` (from the\n``databricks-agentbricks`` package), which returns ``remember``, ``recall``,\n``forget`` and ``list_memories`` \u2014 persisting to the Databricks Agents\nManaged Memory API. ``tools`` narrows that set. Equivalent to\n``type: factory`` pointing at the wrapper, but with typed fields.\n\nThis is distinct from the agent's auto-attached long-term ``store`` tools:\nit is an explicit, config-selected tool the agent calls to persist and\nretrieve facts for the calling user (or a configured ``actor``).",
       "properties": {
         "type": {
           "const": "agentbricks_memory",
@@ -920,7 +920,7 @@
             }
           ],
           "default": null,
-          "description": "Identity that owns the memories \u2014 a single partition captured in the tool closures for the life of the built agent (NOT per request), not exposed to the model. When omitted, the ambient deploy/OBO identity is resolved. In a multi-user deployment set this per deployment to avoid co-mingling callers' memories.",
+          "description": "Identity that owns the memories, never exposed to the model. Omit it for per-user memory: each request uses the caller's identity (user_id / actor_id, or the OBO user), falling back to the deployment's identity when a request carries none. Set it to share one memory partition across every caller of the deployment.",
           "title": "Actor"
         },
         "tools": {

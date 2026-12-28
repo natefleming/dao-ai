@@ -7938,7 +7938,7 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
 
     This is distinct from the agent's auto-attached long-term ``store`` tools:
     it is an explicit, config-selected tool the agent calls to persist and
-    retrieve facts for a given ``actor``.
+    retrieve facts for the calling user (or a configured ``actor``).
     """
 
     model_config = ConfigDict(use_enum_values=True, extra="forbid")
@@ -7956,11 +7956,11 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
     actor: Optional[AnyVariable] = Field(
         default=None,
         description=(
-            "Identity that owns the memories — a single partition captured in the "
-            "tool closures for the life of the built agent (NOT per request), not "
-            "exposed to the model. When omitted, the ambient deploy/OBO identity is "
-            "resolved. In a multi-user deployment set this per deployment to avoid "
-            "co-mingling callers' memories."
+            "Identity that owns the memories, never exposed to the model. Omit it "
+            "for per-user memory: each request uses the caller's identity "
+            "(user_id / actor_id, or the OBO user), falling back to the "
+            "deployment's identity when a request carries none. Set it to share "
+            "one memory partition across every caller of the deployment."
         ),
     )
     tools: Optional[list[AgentbricksMemoryToolName]] = Field(

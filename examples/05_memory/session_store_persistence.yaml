@@ -16,8 +16,9 @@
 #
 # 2. MEMORY TOOLS — a first-class `agentbricks_memory` tool exposes the
 #    `remember` / `recall` / `forget` / `list_memories` tools backed by the
-#    Databricks Agents Managed Memory API, scoped to an `actor` (defaults to the
-#    runtime identity). `tools:` narrows the set the agent sees.
+#    Databricks Agents Managed Memory API. Memories are scoped to the calling
+#    user unless a fixed `actor` is configured. `tools:` narrows the set the
+#    agent sees.
 #
 # 3. MEMORY PIPELINE — `session_store.memory_pipeline` provisions a server-side
 #    Agent Bricks ("Dreamer") pipeline that distills this Session Store's
@@ -51,9 +52,6 @@ parameters:
   memory_store:
     description: Databricks Agents memory-store name for the memory tools (created at deploy if missing)
     default: dao-ai-agent-memory
-  memory_actor:
-    description: Identity that owns the remember/recall memories (per-user isolation)
-    default: dao-ai-demo-user
 
 schemas:
   demo_schema: &demo_schema
@@ -92,11 +90,9 @@ tools:
     function:
       type: agentbricks_memory
       store: ${var.memory_store}
-      # Identity the memories belong to. Set explicitly for deterministic,
-      # per-user isolation. If omitted, dao-ai resolves the runtime identity
-      # (OBO user / service principal) — which requires that lookup to succeed
-      # at build time and yields SP-scoped (shared) memory in an App.
-      actor: ${var.memory_actor}
+      # `actor` is omitted, so memories are per user: each request uses the
+      # caller's identity (user_id / actor_id, or the OBO user). Set
+      # `actor: <name>` instead to share one partition across all callers.
       # Optional: bind a subset. Omit to bind every memory tool.
       tools: [remember, recall, forget, list_memories]
 
