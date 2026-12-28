@@ -353,3 +353,81 @@ class TestHitlMiddlewareIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.unit
+class TestSharedFunctionToolNames:
+    """Two tool configs wrapping one function must stay distinct.
+
+    Regression: an audited and a HITL-only variant of ``say_hello_tool`` both
+    produced a runtime tool named ``say_hello_tool``, so the model saw duplicate
+    tool names and the second config's review prompt and decisions replaced the
+    first's.
+    """
+
+    @staticmethod
+    def _models():
+        from dao_ai.config import ToolModel
+
+        audited = ToolModel.model_validate(
+            {
+                "name": "say_hello_audited",
+                "function": {
+                    "type": "python",
+                    "name": "dao_ai.tools.say_hello_tool",
+                    "human_in_the_loop": {
+                        "review_prompt": "audited prompt",
+                        "allowed_decisions": ["approve", "edit", "reject"],
+                    },
+                },
+            }
+        )
+        hitl_only = ToolModel.model_validate(
+            {
+                "name": "say_hello_hitl_only",
+                "function": {
+                    "type": "python",
+                    "name": "dao_ai.tools.say_hello_tool",
+                    "human_in_the_loop": {
+                        "review_prompt": "hitl-only prompt",
+                        "allowed_decisions": ["approve", "reject"],
+                    },
+                },
+            }
+        )
+        return audited, hitl_only
+
+    @pytest.fixture(autouse=True)
+    def _fresh_registry(self, monkeypatch):
+        from dao_ai.tools import core
+
+        monkeypatch.setattr(core, "tool_registry", {})
+
+    def test_colliding_tools_take_their_config_names(self) -> None:
+        from dao_ai.tools import create_tools
+
+        names = [t.name for t in create_tools(list(self._models()))]
+        assert names == ["say_hello_audited", "say_hello_hitl_only"]
+
+    def test_each_tool_keeps_its_own_hitl_config(self) -> None:
+        from dao_ai.middleware.human_in_the_loop import (
+            create_hitl_middleware_from_tool_models,
+        )
+        from dao_ai.tools import create_tools
+
+        models = list(self._models())
+        create_tools(models)
+        middleware = create_hitl_middleware_from_tool_models(models)
+        interrupt_on = middleware.interrupt_on
+        assert interrupt_on["say_hello_audited"]["description"] == "audited prompt"
+        assert interrupt_on["say_hello_hitl_only"]["description"] == "hitl-only prompt"
+        assert interrupt_on["say_hello_hitl_only"]["allowed_decisions"] == [
+            "approve",
+            "reject",
+        ]
+
+    def test_non_colliding_tool_keeps_its_runtime_name(self) -> None:
+        from dao_ai.tools import create_tools
+
+        audited, _ = self._models()
+        assert [t.name for t in create_tools([audited])] == ["say_hello_tool"]
