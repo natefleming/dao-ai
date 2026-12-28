@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any, Optional
 
@@ -63,6 +64,20 @@ def _message_text(message: BaseMessage) -> str:
     return "".join(parts)
 
 
+_MAX_MIRRORED_SESSIONS = 1024
+
+
+class _MirroredSession:
+    """A cached Session Store session plus the message ids already mirrored."""
+
+    __slots__ = ("lock", "seen", "session")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.session: Any = None
+        self.seen: set[str] = set()
+
+
 class TranscriptMirror:
     """Append a readable transcript to each Session Store session.
 
@@ -76,31 +91,53 @@ class TranscriptMirror:
     per message id. Failures are logged and never interrupt checkpointing.
     """
 
-    def __init__(self, store_name: str) -> None:
+    def __init__(
+        self, store_name: str, max_sessions: int = _MAX_MIRRORED_SESSIONS
+    ) -> None:
         self._store_name = store_name
         self._store: Any = None
-        self._sessions: dict[str, Any] = {}
-        self._mirrored: dict[str, set[str]] = {}
+        self._store_lock = threading.Lock()
+        self._max_sessions = max_sessions
+        # session_id -> _MirroredSession, least recently used first. ``_lock``
+        # only guards this map; network I/O runs under the per-session lock.
+        self._sessions: OrderedDict[str, _MirroredSession] = OrderedDict()
         self._lock = threading.Lock()
 
-    def _session(self, session_id: str) -> Any:
-        session = self._sessions.get(session_id)
-        if session is None:
+    def _session_store(self) -> Any:
+        with self._store_lock:
             if self._store is None:
                 from databricks_agentkit import AgentKitClient
 
                 self._store = AgentKitClient().session_stores.get(self._store_name)
-            session = self._store.get(session_id)
-            # Seed from items already mirrored (by this or an earlier process).
-            self._mirrored[session_id] = {
-                str(item.data.get("message_id"))
-                for item in session.list_items()
-                if isinstance(item.data, dict)
-                and item.data.get("type") == TRANSCRIPT_ITEM_TYPE
-                and item.data.get("message_id")
-            }
-            self._sessions[session_id] = session
-        return session
+            return self._store
+
+    def _entry(self, session_id: str) -> "_MirroredSession":
+        with self._lock:
+            entry = self._sessions.get(session_id)
+            if entry is None:
+                entry = _MirroredSession()
+                self._sessions[session_id] = entry
+                while len(self._sessions) > self._max_sessions:
+                    self._sessions.popitem(last=False)
+            else:
+                self._sessions.move_to_end(session_id)
+            return entry
+
+    def _load(self, session_id: str, entry: "_MirroredSession") -> None:
+        """Fetch the session and seed the ids already mirrored to it.
+
+        Seeding from the stored items keeps dedup correct across processes and
+        after this entry was evicted from the cache.
+        """
+        session = self._session_store().get(session_id)
+        entry.seen = {
+            str(item.data.get("message_id"))
+            for item in session.list_items()
+            if isinstance(item.data, dict)
+            and item.data.get("type") == TRANSCRIPT_ITEM_TYPE
+            and item.data.get("message_id")
+        }
+        entry.session = session
 
     def mirror(self, config: RunnableConfig, checkpoint: Checkpoint) -> None:
         configurable: dict[str, Any] = config.get("configurable") or {}
@@ -113,9 +150,12 @@ class TranscriptMirror:
             return
         messages: Any = (checkpoint.get("channel_values") or {}).get("messages") or []
         try:
-            with self._lock:
-                session = self._session(str(thread_id))
-                seen: set[str] = self._mirrored[str(thread_id)]
+            entry = self._entry(str(thread_id))
+            with entry.lock:
+                if entry.session is None:
+                    self._load(str(thread_id), entry)
+                session = entry.session
+                seen: set[str] = entry.seen
                 items: list[dict[str, str]] = []
                 for message in messages:
                     if not isinstance(message, (HumanMessage, AIMessage)):

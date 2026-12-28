@@ -44,10 +44,22 @@ tools:
 
 `remember` stores a fact, `recall` searches (BM25 full text), `forget` removes a
 fact, and `list_memories` lists what is stored. Memories belong to an *actor*.
-With `actor` omitted, each request uses the caller's identity (`user_id` /
-`actor_id`, or the OBO user), so every user of a multi-user app has their own
-memories; a request with no identity falls back to the deployment's identity.
-Setting `actor` makes one partition that every caller shares.
+Setting `actor` makes one partition that every caller shares. With `actor`
+omitted, each request uses the caller's **verified** identity, so every user of
+a multi-user app has their own memories:
+
+| Runtime | Identity used |
+|---|---|
+| Databricks Apps | the user the Apps proxy authenticated, by email (`x-forwarded-email`) |
+| Model Serving | the OBO user (the endpoint needs an on-behalf-of resource) |
+| Local / notebook | `user_id` / `actor_id` from the request, else the current identity |
+
+A `user_id` / `actor_id` sent in the request body is ignored on Apps and Model
+Serving, because any caller can put any value there. When no verified identity
+exists (for example Model Serving without OBO), the memory tools refuse the call
+instead of using a shared partition. Set `allow_client_identity: true` to accept
+the request's `user_id` in that case; only do this when every caller is a trusted
+backend, since any caller can then read and write any user's memories.
 
 ## Memory distillation pipeline
 

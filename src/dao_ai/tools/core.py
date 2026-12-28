@@ -161,32 +161,38 @@ def _disambiguate_tool_names(tools: dict[str, Sequence[RunnableLike]]) -> None:
     ToolModel that produced it (``<tool model>`` for a single tool,
     ``<tool model>_<tool>`` within a toolkit) and written back to
     ``tool_registry`` so :func:`resolve_tool_names` returns the same names to
-    that middleware. Non-colliding tools keep their names.
+    that middleware. Non-colliding tools keep their names; a new name that is
+    already taken gets a numeric suffix (``_2``, ``_3``, ...).
     """
     owners: dict[str, set[str]] = {}
     for model_name, tool_list in tools.items():
-        for tool in tool_list:
-            if isinstance(tool, BaseTool):
-                owners.setdefault(tool.name, set()).add(model_name)
+        for item in tool_list:
+            if isinstance(item, BaseTool):
+                owners.setdefault(item.name, set()).add(model_name)
     colliding: set[str] = {name for name, models in owners.items() if len(models) > 1}
     if not colliding:
         return
+    taken: set[str] = set(owners) - colliding
     for model_name, tool_list in list(tools.items()):
         if not any(isinstance(t, BaseTool) and t.name in colliding for t in tool_list):
             continue
         renamed: list[RunnableLike] = []
-        for tool in tool_list:
-            if isinstance(tool, BaseTool) and tool.name in colliding:
-                new_name = model_name if len(tool_list) == 1 else f"{model_name}_{tool.name}"
+        for item in tool_list:
+            if isinstance(item, BaseTool) and item.name in colliding:
+                base = model_name if len(tool_list) == 1 else f"{model_name}_{item.name}"
+                new_name, suffix = base, 2
+                while new_name in taken:
+                    new_name, suffix = f"{base}_{suffix}", suffix + 1
+                taken.add(new_name)
                 logger.warning(
                     "Tool name shared by several tool configs; exposing it under the "
                     "config name so the model and per-tool middleware can tell them apart",
-                    tool_name=tool.name,
+                    tool_name=item.name,
                     renamed_to=new_name,
                     tool_model=model_name,
                 )
-                tool = tool.model_copy(update={"name": new_name})
-            renamed.append(tool)
+                item = item.model_copy(update={"name": new_name})
+            renamed.append(item)
         tools[model_name] = renamed
         tool_registry[model_name] = renamed
 

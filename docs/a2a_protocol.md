@@ -154,10 +154,19 @@ store and the LangGraph Postgres checkpointer, point all three at the
 same `DatabaseModel` anchor; `AsyncPostgresPoolManager` dedupes by
 connection-string value.
 
-The Lakebase table is `(task_id PRIMARY KEY, context_id, state,
+The Lakebase table is `(task_id PRIMARY KEY, owner, context_id, state,
 task_json, created_at, updated_at)`. `LakebaseTaskStore.ensure_schema()`
 creates the table idempotently on first use (skipped when a provisioning
-notebook has already created it).
+notebook has already created it). A table from an earlier dao-ai release gets
+the `owner` column added on first use; its existing tasks get an empty owner,
+so authenticated callers no longer see them.
+
+**Tasks are scoped to the caller.** On Databricks Apps the A2A caller is the
+user the Apps proxy authenticated, keyed by `x-forwarded-email` (falling back
+to `x-forwarded-user`; the display name in `x-forwarded-preferred-username` is
+not unique, so it is not used). Both task stores key tasks by that user, so `GetTask`,
+`ListTasks` and `CancelTask` only see the caller's own tasks. Outside Apps the
+headers are not trusted and every caller shares one unauthenticated scope.
 
 Example — Lakebase-backed task store sharing the background pool:
 

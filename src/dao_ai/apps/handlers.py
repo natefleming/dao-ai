@@ -35,16 +35,18 @@ def _inject_headers_into_request(request: ResponsesAgentRequest) -> None:
     and injects them into request.custom_inputs.configurable.headers so they
     flow through to Context and can be used for OBO authentication.
     """
-    headers: dict[str, str] = get_request_headers()
-    if headers:
-        if request.custom_inputs is None:
-            request.custom_inputs = {}
-        if "configurable" not in request.custom_inputs:
-            request.custom_inputs["configurable"] = {}
-        request.custom_inputs["configurable"]["headers"] = headers
-        # Log header keys only (never values — one carries the OBO token) so the
-        # available OBO identity headers can be confirmed without leaking secrets.
-        logger.debug("Injected request headers", header_keys=sorted(headers.keys()))
+    headers: dict[str, str] = get_request_headers() or {}
+    if request.custom_inputs is None:
+        request.custom_inputs = {}
+    if "configurable" not in request.custom_inputs:
+        request.custom_inputs["configurable"] = {}
+    # Always overwrite: headers in the request body are client-controlled, and
+    # identity derived from them (OBO, per-user memory) must come only from the
+    # Apps ingress, even when it forwarded none.
+    request.custom_inputs["configurable"]["headers"] = headers
+    # Log header keys only (never values — one carries the OBO token) so the
+    # available OBO identity headers can be confirmed without leaking secrets.
+    logger.debug("Injected request headers", header_keys=sorted(headers.keys()))
 
 
 # Load environment variables from .env.local if it exists

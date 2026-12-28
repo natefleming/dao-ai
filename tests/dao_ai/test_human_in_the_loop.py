@@ -409,6 +409,31 @@ class TestSharedFunctionToolNames:
         names = [t.name for t in create_tools(list(self._models()))]
         assert names == ["say_hello_audited", "say_hello_hitl_only"]
 
+    def test_renamed_tool_never_takes_an_existing_name(self) -> None:
+        """Regression: renaming to the config name could collide with another
+        tool whose runtime name already was that config name."""
+        from langchain_core.tools import tool as make_tool
+
+        from dao_ai.tools import core
+
+        @make_tool
+        def shared(x: str) -> str:
+            """Shared."""
+            return x
+
+        @make_tool
+        def a(x: str) -> str:
+            """Already named after config 'a'."""
+            return x
+
+        tools = {"a": [shared], "b": [shared], "c": [a]}
+        core._disambiguate_tool_names(tools)
+        names = [t.name for tool_list in tools.values() for t in tool_list]
+        assert len(names) == len(set(names)), names
+        assert tools["c"][0].name == "a"
+        assert tools["a"][0].name == "a_2"
+        assert tools["b"][0].name == "b"
+
     def test_each_tool_keeps_its_own_hitl_config(self) -> None:
         from dao_ai.middleware.human_in_the_loop import (
             create_hitl_middleware_from_tool_models,

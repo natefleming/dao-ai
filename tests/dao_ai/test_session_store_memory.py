@@ -624,6 +624,30 @@ class TestBundlePathStoreProvisioning:
         )
         assert calls == []
 
+    def test_provisioning_failure_never_fails_the_deploy(
+        self, calls, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dao_ai.cli import _provision_agentbricks_stores_for_app
+        from dao_ai.providers import agentbricks
+
+        def boom(w, sp, config):
+            raise RuntimeError("store API down")
+
+        monkeypatch.setattr(agentbricks, "provision_agentbricks_stores", boom)
+        _provision_agentbricks_stores_for_app(self._config(), dry_run=False)  # type: ignore[arg-type]
+
+    def test_app_space_lookup_failure_never_fails_the_deploy(self, calls) -> None:
+        from dao_ai.cli import _provision_agentbricks_stores_for_app
+
+        class BadSpace:
+            def resolve(self, w):
+                raise RuntimeError("space lookup failed")
+
+        config = self._config()
+        config.app.app_space = BadSpace()
+        _provision_agentbricks_stores_for_app(config, dry_run=False)  # type: ignore[arg-type]
+        assert calls == []
+
 
 # ---------------------------------------------------------------------------
 # Memory (Dreamer) pipelines
@@ -937,3 +961,180 @@ def test_per_request_call_does_not_nest_a_second_tool_span(
     }["recall"]
     runtime = types.SimpleNamespace(context=Context(user_id="alice"))
     assert recall.func(query="q", runtime=runtime) == "recall:alice"
+
+
+# ---------------------------------------------------------------------------
+# Memory identity is verified, never taken from the request body (security)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestTranscriptMirrorConcurrency:
+    def test_session_cache_is_bounded_and_dedup_survives_eviction(
+        self, mirror_store
+    ) -> None:
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        m = TranscriptMirror("sess-store", max_sessions=2)
+        human = HumanMessage(content="hello", id="h1")
+        for tid in ("t1", "t2", "t3"):
+            m.mirror({"configurable": {"thread_id": tid}}, _ckpt(human))
+        assert list(m._sessions) == ["t2", "t3"]
+
+        # t1 was evicted: re-mirroring reloads it and dedups from stored items.
+        m.mirror({"configurable": {"thread_id": "t1"}}, _ckpt(human))
+        assert len(mirror_store["t1"].items) == 1
+        assert len(m._sessions) == 2
+
+    def test_slow_session_does_not_block_other_sessions(self, mirror_store) -> None:
+        import threading
+
+        from langchain_core.messages import HumanMessage
+
+        from dao_ai.memory.session_store import TranscriptMirror
+
+        release = threading.Event()
+        entered = threading.Event()
+
+        class SlowSession(_FakeSession):
+            def append_items(self, items):
+                entered.set()
+                release.wait(timeout=10)
+                super().append_items(items)
+
+        mirror_store["slow"] = SlowSession()
+        m = TranscriptMirror("sess-store")
+        human = HumanMessage(content="hi", id="h1")
+        slow = threading.Thread(
+            target=m.mirror,
+            args=({"configurable": {"thread_id": "slow"}}, _ckpt(human)),
+        )
+        slow.start()
+        assert entered.wait(timeout=5)
+
+        fast = threading.Thread(
+            target=m.mirror,
+            args=({"configurable": {"thread_id": "fast"}}, _ckpt(human)),
+        )
+        fast.start()
+        fast.join(timeout=2)
+        try:
+            assert not fast.is_alive(), "fast session blocked behind slow one"
+            assert len(mirror_store["fast"].items) == 1
+        finally:
+            release.set()
+            slow.join(timeout=5)
+            fast.join(timeout=5)
+        assert len(mirror_store["slow"].items) == 1
+
+
+class TestMemoryCallerIdentity:
+    """Regression: per-user memory keyed on ``custom_inputs.configurable.user_id``,
+    so any caller could read, write or delete another user's memories."""
+
+    @staticmethod
+    def _recall(monkeypatch, *, user_id=None, headers=None, allow=False):
+        import dao_ai.tools.session_store as mod
+        from dao_ai.state import Context
+
+        tools = {
+            t.name: t
+            for t in mod.create_agentbricks_memory_tools(
+                store="mem-store", allow_client_identity=allow
+            ).get_tools()
+        }
+        runtime = types.SimpleNamespace(
+            context=Context(user_id=user_id, headers=headers)
+        )
+        return tools["recall"].func(query="q", runtime=runtime)
+
+    def test_app_uses_ingress_identity_not_spoofed_user_id(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        result = self._recall(
+            monkeypatch,
+            user_id="victim@corp_com",
+            headers={"x-forwarded-email": "attacker@corp.com"},
+        )
+        assert result == "recall:attacker@corp_com"
+        assert "victim@corp_com" not in stub_agentkit["actors"]
+
+    def test_app_keys_on_email_not_display_name(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression (found live): Apps sets x-forwarded-preferred-username to
+        the display name, which two users can share."""
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        result = self._recall(
+            monkeypatch,
+            user_id=None,
+            headers={
+                "x-forwarded-preferred-username": "Pat Smith",
+                "x-forwarded-email": "pat.smith@corp.com",
+            },
+        )
+        assert result == "recall:pat_smith@corp_com"
+
+    def test_app_without_identity_headers_is_refused(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
+
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        result = self._recall(monkeypatch, user_id="victim@corp_com", headers={})
+        assert result == mod.NO_TRUSTED_IDENTITY_MESSAGE
+        assert "victim@corp_com" not in stub_agentkit["actors"]
+
+    def test_model_serving_uses_obo_caller(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
+
+        monkeypatch.delenv("DATABRICKS_APP_NAME", raising=False)
+        monkeypatch.setattr(mod, "is_in_model_serving", lambda: True)
+        monkeypatch.setattr(mod, "_model_serving_caller", lambda: "obo.user@corp.com")
+        assert self._recall(monkeypatch, user_id="victim@corp_com") == (
+            "recall:obo_user@corp_com"
+        )
+
+    def test_model_serving_without_obo_is_refused(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
+
+        monkeypatch.delenv("DATABRICKS_APP_NAME", raising=False)
+        monkeypatch.setattr(mod, "is_in_model_serving", lambda: True)
+        monkeypatch.setattr(mod, "_model_serving_caller", lambda: None)
+        assert (
+            self._recall(monkeypatch, user_id="victim@corp_com")
+            == mod.NO_TRUSTED_IDENTITY_MESSAGE
+        )
+
+    def test_allow_client_identity_opts_in_to_request_user(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
+
+        monkeypatch.delenv("DATABRICKS_APP_NAME", raising=False)
+        monkeypatch.setattr(mod, "is_in_model_serving", lambda: True)
+        monkeypatch.setattr(mod, "_model_serving_caller", lambda: None)
+        assert (
+            self._recall(monkeypatch, user_id="backend-user", allow=True)
+            == "recall:backend-user"
+        )
+
+    def test_actor_cache_is_bounded(
+        self, stub_agentkit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dao_ai.tools.session_store as mod
+        from dao_ai.state import Context
+
+        monkeypatch.setattr(mod, "_MAX_CACHED_ACTORS", 2)
+        memory = mod._PerRequestMemory("mem-store", lambda: "fallback")
+        for user in ("u1", "u2", "u3"):
+            runtime = types.SimpleNamespace(context=Context(user_id=user))
+            memory.call("recall", runtime, query="q")
+        assert list(memory._by_actor) == ["u2", "u3"]

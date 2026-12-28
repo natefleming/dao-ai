@@ -253,6 +253,32 @@ def resolve_user_id_from_headers(headers: dict[str, Any] | None) -> str | None:
     return None
 
 
+# Unique, stable caller keys for access scoping. ``x-forwarded-preferred-username``
+# is left out: on Databricks Apps it carries the display name, which is not unique.
+_CALLER_IDENTITY_HEADER_PREFERENCE: tuple[str, ...] = (
+    "x-forwarded-email",
+    "x-forwarded-user",
+)
+
+
+def resolve_caller_identity_from_headers(headers: dict[str, Any] | None) -> str | None:
+    """Resolve a unique caller key from trusted ingress headers.
+
+    For scoping access (memory partitions, A2A task ownership) the key must be
+    unique per user, so this prefers the email, then the numeric
+    ``x-forwarded-user`` id, case-insensitively. Returns ``None`` when neither
+    is present. Only trust the result where a proxy sets these headers (Apps).
+    """
+    if not headers:
+        return None
+    lowered: dict[str, Any] = {str(k).lower(): v for k, v in headers.items()}
+    for name in _CALLER_IDENTITY_HEADER_PREFERENCE:
+        value = lowered.get(name)
+        if value:
+            return str(value)
+    return None
+
+
 def _extract_text_content(content: str | list[dict[str, Any]]) -> str:
     """Extract text from message content, handling provider content-block formats.
 

@@ -15,7 +15,9 @@ facts.
 
 from __future__ import annotations
 
+import os
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
@@ -25,7 +27,9 @@ from loguru import logger
 from pydantic import ConfigDict, Field
 
 from dao_ai.config import AnyVariable, value_of
+from dao_ai.models import resolve_caller_identity_from_headers
 from dao_ai.state import Context
+from dao_ai.utils import is_in_model_serving
 
 
 class AgentbricksMemoryToolkit(BaseToolkit):
@@ -74,37 +78,88 @@ def _resolve_actor(actor: AnyVariable | None) -> str:
     return resolved
 
 
-class _PerRequestMemory:
-    """Library memory tools, built lazily per actor and shared across requests.
+_MAX_CACHED_ACTORS = 1024
+NO_TRUSTED_IDENTITY_MESSAGE = (
+    "Long-term memory is unavailable for this request: the caller's identity "
+    "could not be verified."
+)
 
-    Building tools for an actor performs no network call; each actor's tools are
-    cached so repeated turns reuse them.
+
+def _model_serving_caller() -> str | None:
+    """The calling user on Model Serving, from the OBO user credentials.
+
+    Returns ``None`` when the endpoint has no user credentials for this request
+    (the model was not logged with user auth), so the caller is unknown.
+    """
+    try:
+        from databricks.sdk import WorkspaceClient
+        from databricks_ai_bridge import ModelServingUserCredentials
+
+        client = WorkspaceClient(credentials_strategy=ModelServingUserCredentials())
+        return client.current_user.me().user_name or None
+    except Exception as exc:  # noqa: BLE001 - absence of OBO is an expected state
+        logger.debug("No Model Serving caller identity", error=type(exc).__name__)
+        return None
+
+
+class _PerRequestMemory:
+    """Library memory tools for the verified caller of each request.
+
+    The memory actor comes only from identity the client cannot set: the
+    identity headers dao-ai injects from the Databricks Apps ingress, or the
+    Model Serving OBO user. A ``user_id`` / ``actor_id`` in the request body is
+    trusted only with ``allow_client_identity`` (for endpoints whose callers are
+    trusted backends). Outside Apps and Model Serving (local runs, notebooks) the
+    process has a single user, so the request's user or the ambient identity is
+    used. Tools are built lazily per actor (no network call) and kept in a bounded
+    LRU cache.
     """
 
-    def __init__(self, store: str | None, fallback_actor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        store: str | None,
+        fallback_actor: Callable[[], str],
+        allow_client_identity: bool = False,
+    ) -> None:
         self._store = store
         self._fallback_actor = fallback_actor
+        self._allow_client_identity = allow_client_identity
         self._fallback: str | None = None
-        self._by_actor: dict[str, dict[str, BaseTool]] = {}
+        self._by_actor: OrderedDict[str, dict[str, BaseTool]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def _actor(self, runtime: Optional[ToolRuntime[Context]]) -> str:
+    def _actor(self, runtime: Optional[ToolRuntime[Context]]) -> str | None:
         context = runtime.context if runtime is not None else None
-        user_id = context.user_id if isinstance(context, Context) else None
-        if user_id:
-            return user_id
-        # No caller identity on this request: use the deployment's own identity.
-        with self._lock:
-            if self._fallback is None:
-                self._fallback = self._fallback_actor()
-            return self._fallback
+        context = context if isinstance(context, Context) else None
+        client_user: str | None = context.user_id if context else None
 
-    def call(
-        self, name: str, runtime: Optional[ToolRuntime[Context]], **kwargs: Any
-    ) -> str:
+        trusted: str | None
+        if os.getenv("DATABRICKS_APP_NAME"):
+            # Headers are overwritten from the Apps ingress on every request.
+            trusted = resolve_caller_identity_from_headers(
+                context.headers if context else None
+            )
+        elif is_in_model_serving():
+            trusted = _model_serving_caller()
+        else:
+            # Local / notebook: a single-user process.
+            if client_user:
+                return client_user
+            with self._lock:
+                if self._fallback is None:
+                    self._fallback = self._fallback_actor()
+                return self._fallback
+
+        if trusted:
+            # Same normalization as dao-ai's memory namespaces.
+            return trusted.replace(".", "_")
+        if self._allow_client_identity and client_user:
+            return client_user
+        return None
+
+    def _tools_for(self, actor: str) -> dict[str, BaseTool]:
         from databricks_agentkit.langgraph import memory_tools
 
-        actor = self._actor(runtime)
         with self._lock:
             tools = self._by_actor.get(actor)
             if tools is None:
@@ -112,9 +167,25 @@ class _PerRequestMemory:
                     t.name: t for t in memory_tools(actor=actor, store=self._store)
                 }
                 self._by_actor[actor] = tools
+                if len(self._by_actor) > _MAX_CACHED_ACTORS:
+                    self._by_actor.popitem(last=False)
+            else:
+                self._by_actor.move_to_end(actor)
+            return tools
+
+    def call(
+        self, name: str, runtime: Optional[ToolRuntime[Context]], **kwargs: Any
+    ) -> str:
+        actor = self._actor(runtime)
+        if actor is None:
+            logger.warning(
+                "Refusing agentbricks memory call without a verified caller identity",
+                tool=name,
+            )
+            return NO_TRUSTED_IDENTITY_MESSAGE
+        target = self._tools_for(actor)[name]
         logger.trace("Agentbricks memory tool call", tool=name, per_request=True)
         args = {k: v for k, v in kwargs.items() if v is not None}
-        target = tools[name]
         # Call the library function directly: invoking the tool would record a
         # second, nested tool span with the same name and arguments as this one.
         func = getattr(target, "func", None)
@@ -164,6 +235,7 @@ def create_agentbricks_memory_tools(
     store: AnyVariable | None = None,
     actor: AnyVariable | None = None,
     tools: Sequence[str] | None = None,
+    allow_client_identity: bool = False,
 ) -> AgentbricksMemoryToolkit:
     """Create the agentbricks long-term memory toolkit.
 
@@ -171,9 +243,13 @@ def create_agentbricks_memory_tools(
         store: Databricks Agents memory-store name. When ``None``, the library
             resolves it from the ``AGENT_MEMORY_STORE`` environment variable.
         actor: Identity owning the memories. When set, every caller shares this
-            one partition. When ``None``, each request uses the caller's identity
-            (``user_id`` / ``actor_id``, or the OBO user), falling back to the
-            deployment's ambient identity for requests that carry none.
+            one partition. When ``None``, each request uses the verified caller
+            (Databricks Apps ingress identity, or the Model Serving OBO user);
+            requests without one are refused. Local runs use the request's user
+            or the ambient identity.
+        allow_client_identity: Also accept the request's ``user_id`` /
+            ``actor_id`` when no verified identity exists. Only for deployments
+            whose callers are trusted backends.
         tools: Names of the memory tools to bind (``remember``, ``recall``,
             ``forget``, ``list_memories``). When ``None``, every tool the library
             provides is bound.
@@ -199,7 +275,9 @@ def create_agentbricks_memory_tools(
         # The library builds tools without network access, so a placeholder
         # actor tells us which tools the store supports and their descriptions.
         library = {t.name: t for t in memory_tools(actor="dao-ai", store=store_value)}
-        memory = _PerRequestMemory(store_value, lambda: _resolve_actor(None))
+        memory = _PerRequestMemory(
+            store_value, lambda: _resolve_actor(None), allow_client_identity
+        )
         provided = []
         for wrapper in _per_request_tools(memory):
             template = library.get(wrapper.name)

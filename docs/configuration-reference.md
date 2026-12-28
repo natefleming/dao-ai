@@ -246,6 +246,7 @@ tools:
       # type: agentbricks_memory — long-term memory (Agent Bricks Managed Memory)
       store: string             # Memory Store name (3-55 chars: lowercase, digits, hyphens)
       actor: string             # Optional: one shared partition; omit for per-user memory
+      allow_client_identity: bool  # Trust request user_id when no verified identity (default: false)
       tools: [remember, recall, forget, list_memories]  # Optional subset (default: all)
       create_if_missing: bool   # Create the store at deploy (default: true)
       # Two tool configs that produce the same runtime tool name (e.g. two

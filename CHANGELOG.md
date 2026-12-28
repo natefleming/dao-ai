@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `mcp<2`: `langchain-mcp-adapters` does not support mcp 2.
   - `databricks-langchain` 0.21: pinned by databricks-agentbricks.
   - `unitycatalog-ai` 0.3.2 and `databricks-connect<17.1`: later unitycatalog-ai releases cap databricks-sdk and typing-extensions.
-- **Memory tools are per user by default.** An `agentbricks_memory` tool without `actor` now resolves the actor from each request's caller identity, instead of sharing one partition across a deployment. Set `actor` to keep a shared partition.
+- **Memory tools are per user by default.** An `agentbricks_memory` tool without `actor` now resolves the actor from each request's verified caller identity, instead of sharing one partition across a deployment: the Apps-authenticated user (by email) or the OBO user on Model Serving. A `user_id` in the request body is ignored there. When no verified identity exists, the memory tools refuse the call; `allow_client_identity: true` trusts the request's `user_id` instead, for trusted-backend callers only. Set `actor` to keep a shared partition.
+- **A2A tasks are scoped to the caller.** On Apps, both task stores key tasks by the user the Apps proxy authenticated, so `GetTask`, `ListTasks` and `CancelTask` only see the caller's own tasks. The Lakebase table gains an `owner` column (added automatically). Existing rows get an empty owner and are no longer visible to authenticated callers.
 - **Tools that share a runtime name are renamed.** When two tool configs produce the same tool name (for example two variants of one function), each tool is exposed under its config name, so the model and the per-tool HITL, audit, retry and context-editing settings can tell them apart.
 - **deepagents 0.7.** `history_path_prefix` must end in `/conversation_history` and maps to `CompositeBackend.artifacts_root`. Volume `read_file` output uses the 0.7 numbered-line format, and `write_file` replaces an existing file.
 - **Examples.**
@@ -38,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--as-mcp` Apps rejected every request with 421 because of FastMCP's localhost-only Host check.
 - Model Serving deploys with an unqualified `registered_model` now fail before registration with a clear fix, rather than inside the deploy job.
 - Audit receipts are written for the tools the agent actually runs. They keyed on the raw factory name before.
+- `LakebaseTaskStore.ListTasks` skips rows it cannot decode instead of failing the whole call, and filters by status in SQL.
+- A failure creating Agent Bricks stores no longer aborts an `agent up` deploy, and a failed trace-table grant no longer skips store provisioning.
+- The transcript mirror no longer serializes every session behind one lock, and its session cache is bounded.
+- A tool renamed to avoid a name collision can no longer take a name another tool already uses.
 - `search_user_profile` no longer queries an empty memory namespace, which LangGraph 1.3 rejects.
 - The `memory` extra declares `orjson`, which `langmem` needs.
 - Refreshed the bundled Genie One MCP tool definitions.

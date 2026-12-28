@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Optional
 import mlflow
 from a2a.compat.v0_3 import conversions as conversions_v03
 from a2a.compat.v0_3 import types as types_v03
+from a2a.server.context import ServerCallContext
+from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types import ListTasksRequest, ListTasksResponse, Task, TaskState
 from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
@@ -40,8 +42,6 @@ from psycopg.types.json import Json
 from dao_ai.background.store import _valid_identifier  # reuse the validator
 
 if TYPE_CHECKING:
-    from a2a.server.context import ServerCallContext
-
     from dao_ai.config import AppConfig, DatabaseModel
 
 
@@ -63,6 +63,18 @@ def _cursor_for(task: Task) -> ListTasksCursor:
     return ListTasksCursor(
         timestamp_ns=timestamp_ns if has_timestamp else None, task_id=task_id
     )
+
+
+def _state_values(state: "TaskState.ValueType") -> list[str]:
+    """Stored ``state`` column values matching ``state``.
+
+    Rows are written with the protocol-1.0 enum name (``TASK_STATE_COMPLETED``);
+    rows from before the a2a-sdk 1.x upgrade hold the protocol-0.3 name
+    (``completed``, ``input-required``).
+    """
+    name = TaskState.Name(state)
+    legacy = name.removeprefix("TASK_STATE_").lower().replace("_", "-")
+    return [name, legacy]
 
 
 def _task_from_json(payload: Any) -> Task:
@@ -89,6 +101,10 @@ class LakebaseTaskStore(TaskStore):
     configured.
 
     The table is created idempotently on first use via :meth:`ensure_schema`.
+
+    Every row carries an ``owner`` resolved from the call context (the same
+    :data:`OwnerResolver` contract as :class:`InMemoryTaskStore`), and
+    ``get`` / ``list`` / ``delete`` only see the caller's own tasks.
     """
 
     def __init__(
@@ -96,10 +112,15 @@ class LakebaseTaskStore(TaskStore):
         database: "DatabaseModel",
         *,
         table_name: str = "dao_ai_a2a_tasks",
+        owner_resolver: OwnerResolver = resolve_user_scope,
     ) -> None:
         self.database = database
         self.table_name = _valid_identifier(table_name)
+        self.owner_resolver = owner_resolver
         self._schema_ready = False
+
+    def _owner(self, context: "Optional[ServerCallContext]") -> str:
+        return self.owner_resolver(context or ServerCallContext())
 
     @mlflow.trace(name="a2a.task_store.ensure_schema", span_type="INTERNAL")
     async def ensure_schema(self) -> None:
@@ -130,6 +151,7 @@ class LakebaseTaskStore(TaskStore):
             ddl_tasks = f"""
             CREATE TABLE IF NOT EXISTS {self.table_name} (
                 task_id    TEXT PRIMARY KEY,
+                owner      TEXT NOT NULL DEFAULT '',
                 context_id TEXT NOT NULL,
                 state      TEXT NOT NULL,
                 task_json  JSONB NOT NULL,
@@ -147,12 +169,21 @@ class LakebaseTaskStore(TaskStore):
                 f"idx_{self.table_name}_updated_at "
                 f"ON {self.table_name} (updated_at)"
             )
-            await self.database.aexecute_update([ddl_tasks, ddl_idx_ctx, ddl_idx_upd])
+            ddl_idx_owner = (
+                f"CREATE INDEX IF NOT EXISTS "
+                f"idx_{self.table_name}_owner "
+                f"ON {self.table_name} (owner, context_id)"
+            )
+            await self.database.aexecute_update(
+                [ddl_tasks, ddl_idx_ctx, ddl_idx_upd, ddl_idx_owner]
+            )
             logger.info(
                 "A2A task store DDL applied",
                 table=self.table_name,
                 database=self.database.name,
             )
+        else:
+            await self._migrate_owner_column()
 
         self._schema_ready = True
         logger.success(
@@ -162,28 +193,64 @@ class LakebaseTaskStore(TaskStore):
             pre_existing=table_present,
         )
 
+    async def _migrate_owner_column(self) -> None:
+        """Add the ``owner`` column to tables created before owner scoping.
+
+        Pre-existing rows get ``owner = ''`` (the unauthenticated scope), so
+        they are no longer visible to authenticated callers. Only runs DDL
+        when the column is missing.
+        """
+        rows = await self.database.aexecute_query(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s "
+            "AND column_name = 'owner'",
+            (self.table_name,),
+        )
+        if rows:
+            return
+        await self.database.aexecute_update(
+            [
+                f"ALTER TABLE {self.table_name} "
+                f"ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT ''",
+                f"CREATE INDEX IF NOT EXISTS idx_{self.table_name}_owner "
+                f"ON {self.table_name} (owner, context_id)",
+            ]
+        )
+        logger.warning(
+            "A2A task store migrated: added owner column; existing tasks are "
+            "now only visible to unauthenticated callers",
+            table=self.table_name,
+            database=self.database.name,
+        )
+
     @mlflow.trace(name="a2a.task_store.save", span_type="INTERNAL")
     async def save(
         self,
         task: Task,
         context: "Optional[ServerCallContext]" = None,
     ) -> None:
-        """Upsert a task by ``task_id``."""
+        """Upsert a task by ``task_id``.
+
+        An existing row owned by someone else is left untouched.
+        """
         await self.ensure_schema()
+        owner = self._owner(context)
         state = TaskState.Name(task.status.state)
         sql = f"""
-        INSERT INTO {self.table_name} (task_id, context_id, state, task_json)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO {self.table_name} (task_id, owner, context_id, state, task_json)
+        VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (task_id) DO UPDATE
             SET context_id = EXCLUDED.context_id,
                 state      = EXCLUDED.state,
                 task_json  = EXCLUDED.task_json,
                 updated_at = NOW()
+            WHERE {self.table_name}.owner = EXCLUDED.owner
         """
         await self.database.aexecute_update(
             sql,
             (
                 task.id,
+                owner,
                 task.context_id,
                 state,
                 Json(MessageToDict(task)),
@@ -204,8 +271,10 @@ class LakebaseTaskStore(TaskStore):
         context: "Optional[ServerCallContext]" = None,
     ) -> Task | None:
         await self.ensure_schema()
-        sql = f"SELECT task_json FROM {self.table_name} WHERE task_id = %s"
-        rows = await self.database.aexecute_query(sql, (task_id,))
+        sql = (
+            f"SELECT task_json FROM {self.table_name} WHERE task_id = %s AND owner = %s"
+        )
+        rows = await self.database.aexecute_query(sql, (task_id, self._owner(context)))
         if not rows:
             logger.trace(
                 "A2A task store miss",
@@ -228,27 +297,40 @@ class LakebaseTaskStore(TaskStore):
         params: ListTasksRequest,
         context: "Optional[ServerCallContext]" = None,
     ) -> ListTasksResponse:
-        """Page through stored tasks with the same semantics as the in-memory store.
+        """Page through the caller's tasks with the in-memory store's semantics.
 
-        ``context_id`` is applied in SQL. ``status`` and
-        ``status_timestamp_after`` are applied in Python because the stored
-        state column can hold legacy values, and the timestamp lives inside
-        the task JSON. Each call therefore reads every task for the context.
+        ``owner``, ``context_id`` and ``status`` are applied in SQL (status
+        matches both protocol-1.0 and legacy 0.3 state names).
+        ``status_timestamp_after`` and the newest-first ordering are applied in
+        Python because the timestamp lives inside the task JSON. Rows that
+        cannot be decoded are skipped with a warning.
         """
         await self.ensure_schema()
+        clauses = ["owner = %s"]
+        args: list[Any] = [self._owner(context)]
         if params.context_id:
-            rows = await self.database.aexecute_query(
-                f"SELECT task_json FROM {self.table_name} WHERE context_id = %s",
-                (params.context_id,),
-            )
-        else:
-            rows = await self.database.aexecute_query(
-                f"SELECT task_json FROM {self.table_name}"
-            )
-        tasks = [_task_from_json(row["task_json"]) for row in rows]
-
+            clauses.append("context_id = %s")
+            args.append(params.context_id)
         if params.status != TaskState.TASK_STATE_UNSPECIFIED:
-            tasks = [task for task in tasks if task.status.state == params.status]
+            clauses.append("state = ANY(%s)")
+            args.append(_state_values(params.status))
+        rows = await self.database.aexecute_query(
+            f"SELECT task_id, task_json FROM {self.table_name} "
+            f"WHERE {' AND '.join(clauses)}",
+            tuple(args),
+        )
+        tasks: list[Task] = []
+        for row in rows:
+            try:
+                tasks.append(_task_from_json(row["task_json"]))
+            except Exception as exc:
+                logger.warning(
+                    "Skipping undecodable A2A task row",
+                    table=self.table_name,
+                    task_id=row.get("task_id"),
+                    error=str(exc),
+                )
+
         if params.HasField("status_timestamp_after"):
             cutoff_ns = params.status_timestamp_after.ToNanoseconds()
             tasks = [
@@ -293,8 +375,8 @@ class LakebaseTaskStore(TaskStore):
         context: "Optional[ServerCallContext]" = None,
     ) -> None:
         await self.ensure_schema()
-        sql = f"DELETE FROM {self.table_name} WHERE task_id = %s"
-        await self.database.aexecute_update(sql, (task_id,))
+        sql = f"DELETE FROM {self.table_name} WHERE task_id = %s AND owner = %s"
+        await self.database.aexecute_update(sql, (task_id, self._owner(context)))
         logger.debug(
             "A2A task deleted",
             table=self.table_name,

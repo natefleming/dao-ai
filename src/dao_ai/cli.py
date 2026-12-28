@@ -5423,16 +5423,24 @@ def _provision_agentbricks_stores_for_app(
             "Agent Bricks store grants."
         )
         return
-    if config.app.app_space is not None:
-        from dao_ai.apps.resources import is_shared_space_principal
+    try:
+        if config.app.app_space is not None:
+            from dao_ai.apps.resources import is_shared_space_principal
 
-        if is_shared_space_principal(config.app.app_space.resolve(w), sp_id):
-            logger.warning(
-                "App runs as the App Space's shared service principal; skipping "
-                "Agent Bricks store grants. Ask the space admin to grant it WRITE."
-            )
-            return
-    provision_agentbricks_stores(w, sp_id, config)
+            if is_shared_space_principal(config.app.app_space.resolve(w), sp_id):
+                logger.warning(
+                    "App runs as the App Space's shared service principal; "
+                    "skipping Agent Bricks store grants. Ask the space admin to "
+                    "grant it WRITE."
+                )
+                return
+        provision_agentbricks_stores(w, sp_id, config)
+    except Exception as e:  # noqa: BLE001 - best-effort, never fails the deploy
+        logger.warning(
+            f"Agent Bricks store provisioning for App {app_name!r} failed "
+            f"({type(e).__name__}: {e}); create the stores and grant its SP "
+            "WRITE manually."
+        )
 
 
 def _wait_for_resource_deleted(

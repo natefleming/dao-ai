@@ -7957,10 +7957,10 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
         default=None,
         description=(
             "Identity that owns the memories, never exposed to the model. Omit it "
-            "for per-user memory: each request uses the caller's identity "
-            "(user_id / actor_id, or the OBO user), falling back to the "
-            "deployment's identity when a request carries none. Set it to share "
-            "one memory partition across every caller of the deployment."
+            "for per-user memory keyed on the verified caller (the Databricks Apps "
+            "ingress identity or the Model Serving OBO user); requests without one "
+            "are refused. Set it to share one memory partition across every caller "
+            "of the deployment."
         ),
     )
     tools: Optional[list[AgentbricksMemoryToolName]] = Field(
@@ -7969,6 +7969,15 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
         description=(
             "Subset of memory tools to bind: remember, recall, forget, "
             "list_memories. When omitted, every tool the library provides is bound."
+        ),
+    )
+    allow_client_identity: bool = Field(
+        default=False,
+        description=(
+            "With actor omitted, also accept the request's user_id / actor_id when "
+            "no verified caller identity exists (for example Model Serving without "
+            "OBO). Any caller can then act as any user, so enable it only when "
+            "every caller is a trusted backend."
         ),
     )
     create_if_missing: bool = Field(
@@ -7991,7 +8000,10 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
         from dao_ai.tools import create_agentbricks_memory_tools
 
         return create_agentbricks_memory_tools(
-            store=self.store, actor=self.actor, tools=self.tools
+            store=self.store,
+            actor=self.actor,
+            tools=self.tools,
+            allow_client_identity=self.allow_client_identity,
         ).get_tools()
 
 
