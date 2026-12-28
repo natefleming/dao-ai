@@ -89,7 +89,7 @@ class IdentityHeadersMiddleware:
         while more:
             message = await receive()
             if message["type"] != "http.request":
-                await self.app(scope, _replay([message]), send)
+                await self.app(scope, _replay([message], receive), send)
                 return
             chunks.append(message.get("body", b""))
             more = message.get("more_body", False)
@@ -109,20 +109,28 @@ class IdentityHeadersMiddleware:
         scope = {**scope, "headers": scope_headers}
         await self.app(
             scope,
-            _replay([{"type": "http.request", "body": body, "more_body": False}]),
+            _replay(
+                [{"type": "http.request", "body": body, "more_body": False}], receive
+            ),
             send,
         )
 
 
-def _replay(messages: list[Message]) -> Receive:
+def _replay(messages: list[Message], receive: Receive) -> Receive:
+    """Serve ``messages`` first, then defer to the real ``receive``.
+
+    Deferring matters: streaming responses wait on ``receive()`` to detect a
+    client disconnect, so answering with a synthetic ``http.disconnect`` would
+    cancel every SSE stream as soon as it starts.
+    """
     queue = list(messages)
 
-    async def receive() -> Message:
+    async def replay() -> Message:
         if queue:
             return queue.pop(0)
-        return {"type": "http.disconnect"}
+        return await receive()
 
-    return receive
+    return replay
 
 
 def pin_identity_headers(body: bytes, request_headers: dict[str, str]) -> bytes:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import types
 import uuid
 from typing import Any, AsyncGenerator, Awaitable, Callable
@@ -149,8 +150,9 @@ class TestDurableRuntimeModel:
 class StubAgent:
     """Streams two deltas and one completed message, echoing what it saw."""
 
-    def __init__(self) -> None:
+    def __init__(self, delay_s: float = 0.0) -> None:
         self.requests: list[ResponsesAgentRequest] = []
+        self.delay_s = delay_s
 
     async def apredict_stream(
         self, request: ResponsesAgentRequest
@@ -158,6 +160,7 @@ class StubAgent:
         self.requests.append(request)
         text = f"echo: {request.input[-1].content}"
         for part in ("echo: ", text[len("echo: ") :]):
+            await asyncio.sleep(self.delay_s)
             yield ResponsesAgentStreamEvent(
                 type="response.output_text.delta", item_id="m1", delta=part
             )
@@ -173,7 +176,9 @@ class StubAgent:
         )
 
 
-def _build(monkeypatch: pytest.MonkeyPatch, *, obo: bool = False):
+def _build(
+    monkeypatch: pytest.MonkeyPatch, *, obo: bool = False, delay_s: float = 0.0
+):
     import dao_ai.apps.a2a.agent_card as agent_card
 
     monkeypatch.setattr(agent_card, "_any_resource_obo", lambda config: obo)
@@ -204,7 +209,7 @@ def _build(monkeypatch: pytest.MonkeyPatch, *, obo: bool = False):
     config = types.SimpleNamespace(
         app=types.SimpleNamespace(durable_runtime=DurableRuntimeModel())
     )
-    agent = StubAgent()
+    agent = StubAgent(delay_s=delay_s)
     app = durable.build_durable_app(config, agent, fallback)  # type: ignore[arg-type]
     return app, agent
 
@@ -391,3 +396,44 @@ def test_recovery_handler_registered_only_when_enabled(
         )
         app = durable.build_durable_app(config, StubAgent(), FastAPI())  # type: ignore[arg-type]
         assert (app._recovery_hook is not None) is recovery
+
+
+@pytest.mark.integration
+def test_streaming_survives_a_real_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SSE over a real uvicorn server (as in a Databricks App), not ASGITransport.
+
+    Regression: the identity middleware once answered ``receive()`` with a
+    synthetic ``http.disconnect`` after replaying the body, so the streaming
+    response believed the client had left and ended the stream early.
+    """
+    import socket
+    import threading
+
+    import uvicorn
+
+    # The agent must outlive the first receive(): a real turn takes seconds.
+    app, _ = _build(monkeypatch, delay_s=0.5)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20) as client:
+            with client.stream(
+                "POST", "/api/invocations", json=_body("real", stream=True)
+            ) as response:
+                assert response.status_code == 200
+                text = "".join(response.iter_text())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert "event: response.output_item.done" in text
+    assert "event: run.completed" in text

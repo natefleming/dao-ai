@@ -333,7 +333,11 @@ class TestGenieOneMcpLive:
             for t in _fetch_tools_from_server(McpFunctionModel(genie=True))
         }
         bundled = {t.name: t.inputSchema for t in genie_one_tool_definitions()}
-        assert bundled == live
+        # Every bundled tool must still exist with the same schema. The server
+        # may add tools (for example ontology_*) that the static snapshot does
+        # not expose yet; those are an opt-in decision, not drift.
+        assert set(bundled) <= set(live), set(bundled) - set(live)
+        assert bundled == {name: live[name] for name in bundled}
 
     def test_ask_poll_and_follow_up_reuse_conversation(self) -> None:
         tools = self._tools()
