@@ -39,14 +39,14 @@ parameters:
 variables:
   client_id: &client_id
     options:
-      - env: RETAIL_AI_DATABRICKS_CLIENT_ID
       - scope: retail_consumer_goods
         secret: RETAIL_AI_DATABRICKS_CLIENT_ID
+      - env: RETAIL_AI_DATABRICKS_CLIENT_ID
   client_secret: &client_secret
     options:
-      - env: RETAIL_AI_DATABRICKS_CLIENT_SECRET
       - scope: retail_consumer_goods
         secret: RETAIL_AI_DATABRICKS_CLIENT_SECRET
+      - env: RETAIL_AI_DATABRICKS_CLIENT_SECRET
 
 schemas:
   audit_schema: &audit_schema
@@ -170,6 +170,13 @@ app:
   name: human_in_the_loop_audited
   description: "HITL demo with tamper-evident audit receipts (v1)."
   log_level: INFO
+  # Model Serving has no ambient identity to read a secret scope, so the
+  # Lakebase credentials reach the endpoint as secret-backed environment
+  # variables (scope-first options above are reflected as {{secrets/...}}).
+  # Without this the HITL checkpointer cannot connect on Model Serving.
+  environment_vars:
+    RETAIL_AI_DATABRICKS_CLIENT_ID: *client_id
+    RETAIL_AI_DATABRICKS_CLIENT_SECRET: *client_secret
 
   registered_model:
     schema: *audit_schema
