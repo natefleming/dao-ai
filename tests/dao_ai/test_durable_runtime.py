@@ -161,9 +161,10 @@ class TestDurableRuntimeModel:
 class StubAgent:
     """Streams two deltas and one completed message, echoing what it saw."""
 
-    def __init__(self, delay_s: float = 0.0) -> None:
+    def __init__(self, delay_s: float = 0.0, fail: bool = False) -> None:
         self.requests: list[ResponsesAgentRequest] = []
         self.delay_s = delay_s
+        self.fail = fail
 
     async def apredict_stream(
         self, request: ResponsesAgentRequest
@@ -183,11 +184,19 @@ class StubAgent:
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": text}],
             },
-            custom_outputs={"configurable": {"thread_id": "t"}},
+            custom_outputs={"error": {"type": "RuntimeError"}}
+            if self.fail
+            else {"configurable": {"thread_id": "t"}},
         )
 
 
-def _build(monkeypatch: pytest.MonkeyPatch, *, obo: bool = False, delay_s: float = 0.0):
+def _build(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    obo: bool = False,
+    delay_s: float = 0.0,
+    fail: bool = False,
+):
     import dao_ai.apps.a2a.agent_card as agent_card
 
     monkeypatch.setattr(agent_card, "_any_resource_obo", lambda config: obo)
@@ -220,7 +229,7 @@ def _build(monkeypatch: pytest.MonkeyPatch, *, obo: bool = False, delay_s: float
             name="durable_test", durable_runtime=DurableRuntimeModel()
         )
     )
-    agent = StubAgent(delay_s=delay_s)
+    agent = StubAgent(delay_s=delay_s, fail=fail)
     app = durable.build_durable_app(config, agent, fallback)  # type: ignore[arg-type]
     return app, agent
 
@@ -338,6 +347,24 @@ class TestDurableServer:
         assert state["output"]["output"][0]["content"][0]["text"] == "echo: bg"
         assert "event: run.started" not in replay  # cursor honored
         assert "response.output_item.done" in replay
+
+    def test_agent_error_marks_invocation_failed_but_keeps_events(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _ = _build(monkeypatch, fail=True)
+        body = _body("boom")
+
+        async def scenario(c: httpx.AsyncClient):
+            response = await c.post("/api/invocations", json=body)
+            state = (await c.get(f"/api/invocations/{body['id']}")).json()
+            events = await _sse(c, "GET", f"/api/invocations/{body['id']}/events")
+            return response, state, events
+
+        response, state, events = _serve(app, scenario)
+        assert response.status_code == 500
+        assert state["status"] == "failed"
+        assert state["error"]["code"] == "AGENT_ERROR"
+        assert "response.output_item.done" in events  # partial output replayable
 
     def test_unrouted_paths_fall_through_to_agent_server_app(
         self, monkeypatch: pytest.MonkeyPatch

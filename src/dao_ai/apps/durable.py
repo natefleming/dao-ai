@@ -190,6 +190,10 @@ def to_responses_request(
     return ResponsesAgentRequest(**payload)
 
 
+class AgentTurnError(RuntimeError):
+    """The dao-ai agent failed the turn (it streamed an error message instead)."""
+
+
 def _redact(data: Any, token: str | None) -> Any:
     """Defense in depth: never let the caller's bearer reach the Runtime Store."""
     if not token:
@@ -255,6 +259,12 @@ def _make_handler(
                     output.append(data["item"])
                 if data.get("custom_outputs"):
                     custom_outputs = data["custom_outputs"]
+            error = (custom_outputs or {}).get("error")
+            if isinstance(error, dict):
+                # The agent turned an exception into an error message; record the
+                # invocation as failed so clients retry with a new id.
+                span.set_attributes({"agentbricks.agent_error": str(error.get("type"))})
+                raise AgentTurnError(str(error.get("type") or "agent error"))
             result: dict[str, Any] = {"output": output}
             if custom_outputs is not None:
                 result["custom_outputs"] = custom_outputs

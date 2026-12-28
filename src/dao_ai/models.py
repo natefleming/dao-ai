@@ -2015,7 +2015,10 @@ class LanggraphResponsesAgent(ResponsesAgent):
             # still gets the trace_id (Timeline), the tool-call timeline, and
             # any partial answer — rather than dropping it all on error. Built
             # defensively so a failure here can't mask the original error.
-            error_custom_outputs: dict[str, Any] = {}
+            # ``error`` marks the turn as failed for callers that need a status
+            # (the durable runtime records it as failed); only the exception
+            # class is exposed, never its message.
+            error_custom_outputs: dict[str, Any] = {"error": {"type": type(e).__name__}}
             try:
                 err_trace_id: str | None = mlflow.get_active_trace_id()
                 if err_trace_id:
@@ -2039,7 +2042,7 @@ class LanggraphResponsesAgent(ResponsesAgent):
             yield ResponsesAgentStreamEvent(
                 type="response.output_item.done",
                 item=self.create_text_output_item(text=error_text, id=item_id),
-                custom_outputs=error_custom_outputs or None,
+                custom_outputs=error_custom_outputs,
             )
 
     def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:

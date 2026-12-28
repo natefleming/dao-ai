@@ -43,6 +43,22 @@ parameters:
     description: Autoscaling Lakebase project holding the runtime store
     default: retail-consumer-goods
 
+# Service-principal credentials for Lakebase (scope first, env fallback). The
+# checkpointer creates tables in the database's `public` schema and the runtime
+# its own schema, so the connecting identity needs rights in the project; an
+# App's own service principal has none in a project another role owns.
+variables:
+  client_id: &client_id
+    options:
+    - scope: retail_consumer_goods
+      secret: RETAIL_AI_DATABRICKS_CLIENT_ID
+    - env: RETAIL_AI_DATABRICKS_CLIENT_ID
+  client_secret: &client_secret
+    options:
+    - scope: retail_consumer_goods
+      secret: RETAIL_AI_DATABRICKS_CLIENT_SECRET
+    - env: RETAIL_AI_DATABRICKS_CLIENT_SECRET
+
 schemas:
   demo_schema: &demo_schema
     catalog_name: ${var.catalog}
@@ -55,12 +71,14 @@ resources:
       max_tokens: 2048
 
   databases:
-    # Declared here so the App gets a `postgres` resource (CAN_CONNECT_AND_CREATE)
-    # for its service principal; the runtime connects as that principal.
+    # Declared here so the App gets a `postgres` resource. The runtime and the
+    # checkpointer connect as the service principal configured below.
     runtime_db: &runtime_db
       name: durable-runtime-db
       project: ${var.lakebase_project}
       description: "Agent Bricks runtime store (invocations, events, results)"
+      client_id: *client_id
+      client_secret: *client_secret
 
 # Conversation state keyed by the durable session_id (= thread_id). Shares the
 # runtime database; omit for stateless invocations.

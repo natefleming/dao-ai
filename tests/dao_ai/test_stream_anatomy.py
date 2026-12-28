@@ -144,6 +144,9 @@ def test_error_mid_stream_preserves_partial_answer_and_tool_calls():
     assert done.custom_outputs is not None
     tool_calls = done.custom_outputs.get("tool_calls", [])
     assert any(t["call_id"] == str(tool_run) for t in tool_calls)
+    # The failure is marked by exception class only; the message stays private.
+    assert done.custom_outputs["error"] == {"type": "RuntimeError"}
+    assert "upstream 400" not in str(done.custom_outputs)
 
 
 def test_reasoning_streamed_on_separate_channel_not_in_answer_text():
