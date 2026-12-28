@@ -92,7 +92,6 @@ app:
 
   durable_runtime:
     runtime_store: *runtime_db
-    schema_name: agentbricks_runtime
     recovery: true
     # Exact origins allowed to call /api/invocations from a browser.
     allowed_origins: []

@@ -93,7 +93,7 @@ resources:
 app:
   durable_runtime:
     runtime_store: *runtime_db       # omit for in-memory (development only)
-    schema_name: agentbricks_runtime
+    schema_name: my_agent_runtime    # optional; default agentbricks_runtime_<app name>
     recovery: true
     allowed_origins: []              # exact browser origins for CORS
 ```
@@ -120,6 +120,9 @@ is added alongside them:
   failed invocation stays failed under its id, so retry with a new id.
 - **Sessions.** `session_id` is the dao-ai `thread_id`. Invocations sharing it run
   in order.
+- **Schema.** Runtime tables live in `schema_name`, by default
+  `agentbricks_runtime_<app name>`. A Postgres schema belongs to the identity
+  that created it, so apps sharing a database each need their own.
 - **Durability.** With `runtime_store`, results and events survive restarts and
   redeploys, and any replica can serve polling and replay. Without it, state is
   kept in process memory and the App runs a single worker.

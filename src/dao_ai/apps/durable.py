@@ -264,7 +264,7 @@ def _make_handler(
     return handle
 
 
-def build_runtime_store(durable: DurableRuntimeModel) -> Any:
+def build_runtime_store(durable: DurableRuntimeModel, app_name: str) -> Any:
     """The Runtime Store for ``durable``: Lakebase when configured, else in-memory."""
     from databricks_agentkit.runtime.store import InMemoryRuntimeStore
 
@@ -299,13 +299,14 @@ def build_runtime_store(durable: DurableRuntimeModel) -> Any:
     if endpoint is None or endpoint.status is None or endpoint.status.hosts is None:
         raise RuntimeError(f"No read-write Lakebase endpoint found on {branch_path}")
     host = endpoint.status.hosts.host
+    schema = durable.resolved_schema_name(app_name)
     # Lakebase credentials are minted by ``w``, so connect as that same identity
     # (a service principal's SCIM user_name is its application id).
     username = w.current_user.me().user_name
     logger.info(
         "Durable runtime store: Lakebase",
         endpoint=endpoint.name,
-        schema=durable.schema_name,
+        schema=schema,
     )
     return LakebaseDurableRuntimeStore.from_app_resource(
         endpoint=str(endpoint.name),
@@ -314,7 +315,7 @@ def build_runtime_store(durable: DurableRuntimeModel) -> Any:
         database=str(value_of(database.database)),
         username=username,
         workspace_client=w,
-        schema=durable.schema_name,
+        schema=schema,
     )
 
 
@@ -331,7 +332,7 @@ def build_durable_app(
     assert durable is not None
     requires_user: bool = _any_resource_obo(config)
     server = DurableAgentServer(
-        runtime_store=build_runtime_store(durable),
+        runtime_store=build_runtime_store(durable, config.app.name),
         auth_policy=InvocationAuthPolicy(user_required=requires_user),
         allowed_origins=list(durable.allowed_origins),
     )

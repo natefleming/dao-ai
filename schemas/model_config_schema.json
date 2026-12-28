@@ -4495,11 +4495,18 @@
           "description": "Lakebase autoscaling database holding runtime state (requests, heartbeats, events, results). Declare it under resources.databases so the App gets a postgres resource. Omit for an in-memory store (development only)."
         },
         "schema_name": {
-          "default": "agentbricks_runtime",
-          "description": "Postgres schema the runtime tables are created in.",
-          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
-          "title": "Schema Name",
-          "type": "string"
+          "anyOf": [
+            {
+              "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Postgres schema the runtime tables are created in. Defaults to agentbricks_runtime_<app name>, so apps sharing a database do not collide (the schema belongs to the first identity that creates it).",
+          "title": "Schema Name"
         },
         "recovery": {
           "default": true,

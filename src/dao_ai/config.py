@@ -10782,11 +10782,22 @@ class DurableRuntimeModel(BaseModel):
             "(development only)."
         ),
     )
-    schema_name: str = Field(
-        default="agentbricks_runtime",
+    schema_name: Optional[str] = Field(
+        default=None,
         pattern=r"^[a-z_][a-z0-9_]{0,62}$",
-        description="Postgres schema the runtime tables are created in.",
+        description=(
+            "Postgres schema the runtime tables are created in. Defaults to "
+            "agentbricks_runtime_<app name>, so apps sharing a database do not "
+            "collide (the schema belongs to the first identity that creates it)."
+        ),
     )
+
+    def resolved_schema_name(self, app_name: str) -> str:
+        """``schema_name``, or a per-app default derived from ``app_name``."""
+        if self.schema_name:
+            return self.schema_name
+        suffix = re.sub(r"[^a-z0-9_]+", "_", app_name.lower()).strip("_")
+        return f"agentbricks_runtime_{suffix}"[:63].rstrip("_")
     recovery: bool = Field(
         default=True,
         description=(

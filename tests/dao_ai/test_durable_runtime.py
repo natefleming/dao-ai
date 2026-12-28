@@ -122,7 +122,18 @@ class TestDurableRuntimeModel:
         model = DurableRuntimeModel()
         assert model.runtime_store is None
         assert model.recovery is True
-        assert model.schema_name == "agentbricks_runtime"
+        assert model.schema_name is None
+
+    def test_schema_defaults_per_app(self) -> None:
+        model = DurableRuntimeModel()
+        assert (
+            model.resolved_schema_name("My-App v2") == "agentbricks_runtime_my_app_v2"
+        )
+        assert len(model.resolved_schema_name("x" * 200)) == 63
+        assert (
+            DurableRuntimeModel(schema_name="custom").resolved_schema_name("a")
+            == "custom"
+        )
 
     def test_non_lakebase_store_rejected(self) -> None:
         with pytest.raises(ValueError, match="must be a Lakebase database"):
@@ -176,9 +187,7 @@ class StubAgent:
         )
 
 
-def _build(
-    monkeypatch: pytest.MonkeyPatch, *, obo: bool = False, delay_s: float = 0.0
-):
+def _build(monkeypatch: pytest.MonkeyPatch, *, obo: bool = False, delay_s: float = 0.0):
     import dao_ai.apps.a2a.agent_card as agent_card
 
     monkeypatch.setattr(agent_card, "_any_resource_obo", lambda config: obo)
@@ -207,7 +216,9 @@ def _build(
         return {"status": "ok"}
 
     config = types.SimpleNamespace(
-        app=types.SimpleNamespace(durable_runtime=DurableRuntimeModel())
+        app=types.SimpleNamespace(
+            name="durable_test", durable_runtime=DurableRuntimeModel()
+        )
     )
     agent = StubAgent(delay_s=delay_s)
     app = durable.build_durable_app(config, agent, fallback)  # type: ignore[arg-type]
@@ -391,7 +402,8 @@ def test_recovery_handler_registered_only_when_enabled(
     for recovery in (True, False):
         config = types.SimpleNamespace(
             app=types.SimpleNamespace(
-                durable_runtime=DurableRuntimeModel(recovery=recovery)
+                name="durable_test",
+                durable_runtime=DurableRuntimeModel(recovery=recovery),
             )
         )
         app = durable.build_durable_app(config, StubAgent(), FastAPI())  # type: ignore[arg-type]
