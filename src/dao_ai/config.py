@@ -13677,6 +13677,27 @@ class AppConfig(BaseModel):
         logger.info(f"Saving image to {path}")
         save_image(create_dao_ai_graph(config=self), path=path)
 
+    def assert_model_serving_deployable(self) -> None:
+        """Fail fast when the config cannot be registered for Model Serving.
+
+        Model Serving deploys a Unity Catalog registered model, which needs a
+        three-level ``catalog.schema.name``. Without this check a missing
+        ``app.registered_model.schema`` surfaces only as an opaque MLflow
+        "Bad model name" error deep inside the deploy job.
+        """
+        registered = self.app.registered_model if self.app else None
+        if registered is None:
+            raise ValueError(
+                "app.registered_model is required to deploy to Model Serving."
+            )
+        full_name: str = str(registered.full_name)
+        if len(full_name.split(".")) != 3:
+            raise ValueError(
+                f"app.registered_model resolves to {full_name!r}, but Model Serving "
+                "needs a Unity Catalog name catalog.schema.model: set "
+                "app.registered_model.schema (catalog_name and schema_name)."
+            )
+
     def create_agent(
         self,
         w: WorkspaceClient | None = None,
@@ -13690,6 +13711,7 @@ class AppConfig(BaseModel):
         from dao_ai.providers.base import ServiceProvider
         from dao_ai.providers.databricks import DatabricksProvider
 
+        self.assert_model_serving_deployable()
         provider: ServiceProvider = DatabricksProvider(
             w=w,
             vsc=vsc,

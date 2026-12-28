@@ -20,8 +20,7 @@
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 4096
 
 # =============================================================================
@@ -56,6 +55,9 @@ app:
   log_level: INFO
 
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: deep_agent_minimal
 
   agents:

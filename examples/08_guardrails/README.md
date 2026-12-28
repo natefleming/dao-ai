@@ -213,7 +213,7 @@ middleware:
   veracity_check:
     name: dao_ai.middleware.create_veracity_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
       num_retries: 2
 ```
 
@@ -226,7 +226,7 @@ middleware:
   relevance_check:
     name: dao_ai.middleware.create_relevance_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
 ```
 
 ### Tone Guardrail
@@ -238,7 +238,7 @@ middleware:
   tone_check:
     name: dao_ai.middleware.create_tone_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
       tone: professional   # or: casual, technical, empathetic, concise
 ```
 
@@ -251,7 +251,7 @@ middleware:
   conciseness_check:
     name: dao_ai.middleware.create_conciseness_guardrail_middleware
     args:
-      model: "databricks:/databricks-claude-3-7-sonnet"
+      model: "databricks:/databricks-claude-sonnet-5"
       max_length: 2000
       min_length: 50
       check_verbosity: true
@@ -419,12 +419,12 @@ Either `model`+`prompt` (custom judge) or `scorer` (scorer-based) must be provid
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-3-7-sonnet
+      name: databricks-claude-sonnet-5
       temperature: 0.7            # Higher for creative responses
       max_tokens: 4096
 
     judge_llm: &judge_llm
-      name: databricks-claude-3-7-sonnet
+      name: databricks-claude-sonnet-5
       temperature: 0.3            # Lower for consistent evaluation
       max_tokens: 2048
 ```

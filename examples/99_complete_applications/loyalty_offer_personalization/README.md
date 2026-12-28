@@ -5,7 +5,7 @@
 | ✨ Feature | What this example shows |
 |---|---|
 | 🧭 **Supervisor routing** | A dedicated `fast_llm` supervisor reads each request and hands off to exactly one of 7 specialists via handoff tools. Specialists return control to the supervisor — a **hub-and-spoke** topology, not a pipeline. One handoff per turn; multi-specialist requests are chained across returns. |
-| 🎯 **`ai_query` ranker as single source of truth** | `rank_offers_for_customer(...)` builds the personalization prompt inline and calls `ai_query('databricks-claude-sonnet-4-5', … responseFormat=STRUCT<…>)`. The **same UC function** powers the real-time what-if agent, the batch refresh job, and any external scoring surface — edit the prompt once, every surface picks it up. |
+| 🎯 **`ai_query` ranker as single source of truth** | `rank_offers_for_customer(...)` builds the personalization prompt inline and calls `ai_query('databricks-claude-sonnet-5', … responseFormat=STRUCT<…>)`. The **same UC function** powers the real-time what-if agent, the batch refresh job, and any external scoring surface — edit the prompt once, every surface picks it up. |
 | 🧠 **Lakebase persistent memory** | Reuses the existing `retail-consumer-goods` Lakebase project for checkpointer + namespaced store + background extraction of `user_profile` / `preference` / `episode`. Learns each operator's segments, repeat-investigated customers, and preferred analytical lenses. |
 | 🔍 **Instructed vector retriever** | Hybrid VS over `offer_catalog.description` with LLM query-decomposition (brand/category/discount/season filters lifted from natural language), LLM rerank, and a `ms-marco` cross-encoder rerank on top. |
 | 💬 **One Genie room, two tool faces** | A single Genie space is exposed under two tool names (`query_segment_analytics`, `query_redemption_outcomes`) so the supervisor's routing heuristics can distinguish segment analytics from redemption outcomes. LRU + context-aware (semantic) caching on both. |
@@ -64,7 +64,7 @@ flowchart LR
 ```
 
 **Wiring details that are easy to miss:**
-- The `⚙️ ai_query ranker` is a **UC SQL function**, not a Python tool. When the `what_if_ranker` agent calls `rank_offers_for_customer_uc`, Unity Catalog runs the SQL, which itself issues `ai_query('databricks-claude-sonnet-4-5', …)` back through the gateway. So a single agent turn can cascade into a second, server-side LLM call inside the warehouse.
+- The `⚙️ ai_query ranker` is a **UC SQL function**, not a Python tool. When the `what_if_ranker` agent calls `rank_offers_for_customer_uc`, Unity Catalog runs the SQL, which itself issues `ai_query('databricks-claude-sonnet-5', …)` back through the gateway. So a single agent turn can cascade into a second, server-side LLM call inside the warehouse.
 - The **Genie room is one physical space** but shows up as two tools. Both point at `*loyalty_genie_room`; the descriptions differ so the supervisor routes "top-N by segment" to `segment_analyst` and "did offer X lift redemption" to `redemption_outcomes`.
 - Memory injection (`auto_inject: true`) fires **before** each specialist LLM call, prepending up to 5 stored memories; background extraction runs **after** the turn so it never blocks the response.
 
@@ -170,7 +170,7 @@ sequenceDiagram
 
     Spec->>UC: invoke(customer_id, prompt_version, candidate_offer_ids)
     Note over UC,AIQ: UC SQL builds prompt from customer_features<br/>+ offer_catalog, then calls ai_query
-    UC->>AIQ: ai_query('databricks-claude-sonnet-4-5', …, responseFormat)
+    UC->>AIQ: ai_query('databricks-claude-sonnet-5', …, responseFormat)
     AIQ->>Gateway: chat.completions (structured JSON)
     Gateway-->>AIQ: {"ranking":{"offers":[…10…]}}
     AIQ-->>UC: parsed ARRAY<STRUCT<offer_id,rank,score,reason>>
@@ -348,7 +348,7 @@ Data is deterministic (seeded `rand()` calls) and generated in-warehouse — no 
 
 1. Pulls the customer's `customer_features` row and the attributes of the candidate offers (from `offer_catalog`, filtered by `array_contains`).
 2. Serializes both to JSON and builds a `<task>/<customer_profile>/<candidate_offers>` prompt **inline in SQL**.
-3. Calls `ai_query('databricks-claude-sonnet-4-5', <prompt>, responseFormat => 'STRUCT<ranking: STRUCT<offers: ARRAY<STRUCT<offer_id, rank, score, reason>>>>', modelParameters => (temperature 0.1, max_tokens 1500))`.
+3. Calls `ai_query('databricks-claude-sonnet-5', <prompt>, responseFormat => 'STRUCT<ranking: STRUCT<offers: ARRAY<STRUCT<offer_id, rank, score, reason>>>>', modelParameters => (temperature 0.1, max_tokens 1500))`.
 4. Parses the structured JSON back into `ARRAY<STRUCT<offer_id: STRING, rank: INT, score: DOUBLE, reason: STRING>>` (exactly `least(size(candidates), 10)` elements). Each `reason` is one sentence citing the specific customer feature that drove the rank.
 
 Because the prompt lives inline in this one function, **three surfaces share the exact same ranking logic**: the `what_if_ranker` agent (real-time, single customer), `refresh_offer_rankings(...)` (batch, all eligible customers via a JOIN over `customers_x_eligible_offers`), and any external real-time scoring endpoint. Edit the function → every surface updates. `refresh_offer_rankings` is intentionally **not** registered as an agent tool (it's the offline batch entrypoint), which also saves a slot against the Apps 20-resource cap.
@@ -426,7 +426,7 @@ After the first deploy, populate the rankings out-of-band so `ranking_explainer`
 
 ```sql
 INSERT INTO retail_consumer_goods.loyalty_offers.offer_rankings
-SELECT * FROM retail_consumer_goods.loyalty_offers.refresh_offer_rankings('v1', 'databricks-claude-sonnet-4-5');
+SELECT * FROM retail_consumer_goods.loyalty_offers.refresh_offer_rankings('v1', 'databricks-claude-sonnet-5');
 ```
 
 ### Verify

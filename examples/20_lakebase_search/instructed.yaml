@@ -54,10 +54,10 @@ variables:
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4-5
+      name: databricks-claude-sonnet-5
     # Fast, low-latency model for router / decomposition / verify.
     fast_llm: &fast_llm
-      name: databricks-claude-sonnet-4-5
+      name: databricks-claude-sonnet-5
 
   databases:
     kb_lakebase: &kb_lakebase
@@ -133,6 +133,9 @@ agents:
 app:
   name: dao-ai-lb-instructed-example
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: dao_ai_lb_instructed_example
   agents:
     - name: kb_agent

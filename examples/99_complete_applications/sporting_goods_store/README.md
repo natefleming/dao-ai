@@ -122,7 +122,7 @@ flowchart LR
 
 ## Agents
 
-Seven specialists plus a routing supervisor, identical in both variants except for the tool lists on `inventory` and `pricing` (slim has no UPC-lookup functions). Every specialist runs the shared `tool_calling_llm` (`databricks-claude-sonnet-4-5`, with `databricks-claude-sonnet-4-6` as an automatic fallback); the supervisor runs the faster `supervisor_llm` (`databricks-gpt-5-4-mini`).
+Seven specialists plus a routing supervisor, identical in both variants except for the tool lists on `inventory` and `pricing` (slim has no UPC-lookup functions). Every specialist runs the shared `tool_calling_llm` (`databricks-claude-sonnet-5`, with `databricks-claude-sonnet-4-6` as an automatic fallback); the supervisor runs the faster `supervisor_llm` (`databricks-gpt-5-4-mini`).
 
 | Agent | Role | Tools (full) | Slim delta |
 |---|---|---|---|

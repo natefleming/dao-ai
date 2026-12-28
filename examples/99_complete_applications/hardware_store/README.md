@@ -375,7 +375,7 @@ uv run dao-ai workflow up \
 - **Vector Search endpoint**: `dbdemos_vs_endpoint` exists, or change `endpoint.name` in the config.
 - **SQL Warehouse**: the baseline variant's `parameters.warehouse_id` (`d1be2f7fe7faacb1`) must point at a serverless warehouse for the OTEL trace-table DDL; override with `--param warehouse_id=...`.
 - **Secret scope** (baseline + lakebase): `retail_consumer_goods` scope with keys `RETAIL_AI_DATABRICKS_CLIENT_ID` / `RETAIL_AI_DATABRICKS_CLIENT_SECRET` for the pinned service principal.
-- Model endpoints are parameterized — override any default without editing the file, e.g. `--param llm=databricks-claude-sonnet-4-5`.
+- Model endpoints are parameterized — override any default without editing the file, e.g. `--param llm=databricks-claude-sonnet-5`.
 
 ---
 

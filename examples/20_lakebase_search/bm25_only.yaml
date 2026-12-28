@@ -46,7 +46,7 @@ variables:
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4-5
+      name: databricks-claude-sonnet-5
 
   databases:
     kb_lakebase: &kb_lakebase
@@ -96,6 +96,9 @@ agents:
 app:
   name: dao-ai-lakebase-bm25-example
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: dao_ai_lakebase_bm25_example
   agents:
     - name: lexical_agent

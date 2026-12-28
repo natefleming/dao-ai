@@ -33,13 +33,11 @@ schemas:
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 4096
 
     summarization_llm:
-      name: databricks-claude-sonnet-4
-      temperature: 0.0
+      name: databricks-claude-sonnet-5
       max_tokens: 2048
 
 # =============================================================================

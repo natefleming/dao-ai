@@ -119,6 +119,9 @@ app:
   log_level: INFO
 
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: supervisor_pattern_dao
 
   # List all worker agents that the supervisor can route to

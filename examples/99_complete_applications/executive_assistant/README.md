@@ -7,7 +7,7 @@
 | 🧑‍💼 **Single-agent design** | Exactly one agent, no supervisor/handoff graph. The whole app is one `ResponsesAgent` with two tools. |
 | 🧞 **Genie as a tool** | `type: genie` tool wraps an existing Genie space (natural-language → SQL over `retail_consumer_goods`). The agent decides when and how many times to query. |
 | 🌐 **Live web search** | `langchain_tavily.TavilySearch` wired as a `type: factory` tool for external benchmarks / market context — a real tool span, not just an env var. |
-| 🧠 **Claude Sonnet reasoning** | `databricks-claude-sonnet-4-5` at `temperature: 0.1` — deterministic, multi-step reasoning for executive analysis. |
+| 🧠 **Claude Sonnet reasoning** | `databricks-claude-sonnet-5` at `temperature: 0.1` — deterministic, multi-step reasoning for executive analysis. |
 | 🗂️ **Executive prompt contract** | A long system prompt fixes a 5-part response structure (Executive Summary → Metrics → Root Cause → Recommendations → Risk). |
 | 🔐 **Secret-backed API key** | `TAVILY_API_KEY` resolves from the `retail_consumer_goods` secret scope (or a local env var), injected as an app environment variable. |
 | 📡 **Streaming enabled** | `tags.streaming: true`; users get `CAN_QUERY` on the deployed endpoint. |
@@ -76,7 +76,7 @@ sequenceDiagram
 
 | # | Agent | Model | Tools | Role |
 |---|---|---|---|---|
-| 1 | `executive_assistant_genie` | **databricks-claude-sonnet-4-5** (`temp 0.1`, `max_tokens 8192`) | `executive_assistant_genie_tool` (genie), `tavily_search_tool` (factory) | Executive data analyst & strategic advisor. Queries Genie for internal KPIs/inventory/employee/store metrics, uses Tavily for external benchmarks, and returns a structured executive brief. |
+| 1 | `executive_assistant_genie` | **databricks-claude-sonnet-5** (`temp 0.1`, `max_tokens 8192`) | `executive_assistant_genie_tool` (genie), `tavily_search_tool` (factory) | Executive data analyst & strategic advisor. Queries Genie for internal KPIs/inventory/employee/store metrics, uses Tavily for external benchmarks, and returns a structured executive brief. |
 
 **Tool detail:**
 

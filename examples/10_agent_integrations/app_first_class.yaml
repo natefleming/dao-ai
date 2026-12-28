@@ -24,8 +24,7 @@
 resources:
   models:
     main_llm: &main_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
 
   apps:
     supplier_app: &supplier_app

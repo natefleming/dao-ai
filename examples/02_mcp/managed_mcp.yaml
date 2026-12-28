@@ -16,7 +16,7 @@ parameters:
   # Foundation Model API endpoint.
   llm:
     description: Chat/reasoning serving endpoint for the MCP agent.
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
 
 variables:
   client_id: &client_id

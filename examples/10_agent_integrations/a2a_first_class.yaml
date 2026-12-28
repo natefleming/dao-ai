@@ -31,8 +31,7 @@ variables:
 resources:
   models:
     main_llm: &main_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
 
   # Mode 2 — if delegating to another dao-ai Databricks App, declare it here
   # and reference it under tools via *remote_dao_ai_app.

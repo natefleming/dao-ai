@@ -54,10 +54,10 @@ flowchart LR
 
 | # | Agent | Model | Tools | Role |
 |---|---|---|---|---|
-| — | `supervisor` | `databricks-claude-sonnet-4` | — | Orchestration entry point. With a single downstream agent, its only routing target is `reservation`. |
-| 1 | `reservation` | `databricks-claude-sonnet-4` | `reservation_tool` | Books, cancels, and checks availability for reservations. Its one tool is HITL-gated. |
+| — | `supervisor` | `databricks-claude-sonnet-5` | — | Orchestration entry point. With a single downstream agent, its only routing target is `reservation`. |
+| 1 | `reservation` | `databricks-claude-sonnet-5` | `reservation_tool` | Books, cancels, and checks availability for reservations. Its one tool is HITL-gated. |
 
-Both the agent and the supervisor router run on `databricks-claude-sonnet-4` (`temperature: 0.1`, `max_tokens: 8192`).
+Both the agent and the supervisor router run on `databricks-claude-sonnet-5` (`temperature: 0.1`, `max_tokens: 8192`).
 
 ---
 

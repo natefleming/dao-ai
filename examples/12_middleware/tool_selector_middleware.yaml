@@ -45,14 +45,13 @@ resources:
   models:
     # Main agent model - more expensive, more capable
     main_llm: &main_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 4096
 
     # Tool selector model - cheaper, faster for filtering tools
     # This model analyzes the query and selects relevant tools
     selector_llm: &selector_llm
-      name: databricks-gpt-4o-mini
+      name: databricks-gpt-5-4-mini
       temperature: 0.0
       max_tokens: 1024
 

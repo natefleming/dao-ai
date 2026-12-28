@@ -49,8 +49,7 @@ variables:
 resources:
   models:
     default_llm: &default_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 4096
 
   genie_rooms:

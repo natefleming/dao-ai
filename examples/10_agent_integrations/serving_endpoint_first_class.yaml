@@ -25,8 +25,7 @@
 resources:
   models:
     main_llm: &main_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
 
 tools:
   # 1. FMAPI endpoint as a string (sugar form). api unset → discovery
@@ -35,7 +34,7 @@ tools:
     name: ask_sonnet
     function:
       type: serving_endpoint
-      endpoint: databricks-claude-sonnet-4
+      endpoint: databricks-claude-sonnet-5
       description: |
         Ask Claude Sonnet 4 via the Foundation Model API.
 
@@ -57,8 +56,7 @@ tools:
     function:
       type: serving_endpoint
       endpoint:
-        name: databricks-claude-sonnet-4
-        temperature: 0.9
+        name: databricks-claude-sonnet-5
         max_tokens: 1024
       api: completions
       description: |

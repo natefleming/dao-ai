@@ -28,7 +28,7 @@ parameters:
     default: default
   llm:
     description: Chat/reasoning serving endpoint for the agent
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   memory_store:
     description: Managed Agent Memory store name within the catalog/schema (must already exist)
     default: agent_memory

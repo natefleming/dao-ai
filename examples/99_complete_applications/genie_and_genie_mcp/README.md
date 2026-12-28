@@ -10,7 +10,7 @@
 | 🌐 **Managed Genie MCP** | The inventory path is `type: mcp` with a `genie_room` — dao-ai builds the managed MCP URL and calls Genie as an external MCP tool, authenticated with an explicit service principal. |
 | 🔑 **Explicit SP creds on the MCP leg only** | `genie_mcp` wires `client_id` / `client_secret` / `workspace_host` from the `retail_consumer_goods` secret scope. The `genie` tool leg needs none — it rides the serving/App identity. |
 | 🧩 **Config-only, no assets to provision** | No `data/` or `functions/` dir. The Genie space and its underlying tables are **prerequisites**, not created by deploy. `dao-ai agent up` just registers + serves. |
-| 🤖 **Uniform model** | `databricks-claude-sonnet-4` for both specialists and the supervisor router; `on_behalf_of_user: false` everywhere. |
+| 🤖 **Uniform model** | `databricks-claude-sonnet-5` for both specialists and the supervisor router; `on_behalf_of_user: false` everywhere. |
 
 ---
 

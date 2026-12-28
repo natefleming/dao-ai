@@ -19,7 +19,7 @@ parameters:
     default: databricks-claude-sonnet-5
   fallback_llm:
     description: Same-class fallback serving endpoint (one generation back) the primary llm falls back to when unavailable
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   decomposition_llm:
     description: Fast serving endpoint for query decomposition (lower latency).
     default: databricks-claude-haiku-4-5

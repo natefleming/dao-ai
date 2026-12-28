@@ -31,8 +31,7 @@ resources:
   models:
     # Main coordinator LLM
     coordinator_llm: &coordinator_llm
-      name: databricks-claude-sonnet-4
-      temperature: 0.1
+      name: databricks-claude-sonnet-5
       max_tokens: 2000
 
     # Kasal Financial Analyst Agent

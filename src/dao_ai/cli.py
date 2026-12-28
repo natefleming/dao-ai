@@ -5798,6 +5798,15 @@ def _run_ms_job_bundle(
     """
     from dao_ai.utils import resolve_use_local_source
 
+    if (deploy or run) and not destroy:
+        # Catch an unqualified registered model here rather than ~15 minutes
+        # later inside the deploy-agent job.
+        try:
+            config.assert_model_serving_deployable()
+        except ValueError as e:
+            logger.error(str(e))
+            sys.exit(1)
+
     use_local_source: bool = resolve_use_local_source(development)
 
     # The staged config lives at <staging>/config/<name>; the Job's notebook runs

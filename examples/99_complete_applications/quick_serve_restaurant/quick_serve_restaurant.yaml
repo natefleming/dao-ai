@@ -19,7 +19,7 @@ parameters:
     default: databricks-claude-sonnet-5
   fallback_llm:
     description: Fallback chat serving endpoint when the primary llm is unavailable
-    default: databricks-claude-sonnet-4-5
+    default: databricks-claude-sonnet-5
   embedding_model:
     description: Text embedding serving endpoint for vector search
     default: databricks-gte-large-en

@@ -179,6 +179,9 @@ app:
   log_level: INFO
 
   registered_model:
+    schema:  # Unity Catalog location for Model Serving
+      catalog_name: main
+      schema_name: default
     name: swarm_pattern_dao
 
   # List all agents in the swarm (no hierarchy - they're peers)
