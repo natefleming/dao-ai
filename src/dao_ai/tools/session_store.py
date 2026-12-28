@@ -113,7 +113,12 @@ class _PerRequestMemory:
                 }
                 self._by_actor[actor] = tools
         logger.trace("Agentbricks memory tool call", tool=name, per_request=True)
-        return tools[name].invoke({k: v for k, v in kwargs.items() if v is not None})
+        args = {k: v for k, v in kwargs.items() if v is not None}
+        target = tools[name]
+        # Call the library function directly: invoking the tool would record a
+        # second, nested tool span with the same name and arguments as this one.
+        func = getattr(target, "func", None)
+        return func(**args) if callable(func) else target.invoke(args)
 
 
 def _per_request_tools(memory: _PerRequestMemory) -> list[BaseTool]:

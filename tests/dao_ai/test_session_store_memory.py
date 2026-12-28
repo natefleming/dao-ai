@@ -914,3 +914,26 @@ class TestTranscriptMirror:
         ).checkpointer()
         assert plain._mirror is None
         assert piped._mirror is not None
+
+
+@pytest.mark.unit
+def test_per_request_call_does_not_nest_a_second_tool_span(
+    stub_agentkit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wrapper calls the library function directly; invoking the library
+    tool would record a duplicate nested tool span in the trace."""
+    from langchain_core.tools import StructuredTool
+
+    import dao_ai.tools.session_store as mod
+    from dao_ai.state import Context
+
+    def _no_invoke(self, *a, **k):
+        raise AssertionError("library tool must not be invoked as a tool")
+
+    monkeypatch.setattr(StructuredTool, "invoke", _no_invoke)
+    recall = {
+        t.name: t
+        for t in mod.create_agentbricks_memory_tools(store="mem-store").get_tools()
+    }["recall"]
+    runtime = types.SimpleNamespace(context=Context(user_id="alice"))
+    assert recall.func(query="q", runtime=runtime) == "recall:alice"
