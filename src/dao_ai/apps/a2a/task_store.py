@@ -18,11 +18,22 @@ configured independently of :class:`dao_ai.config.BackgroundModel`.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import mlflow
+from a2a.compat.v0_3 import conversions as conversions_v03
+from a2a.compat.v0_3 import types as types_v03
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
-from a2a.types import Task
+from a2a.types import ListTasksRequest, ListTasksResponse, Task, TaskState
+from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
+from a2a.utils.errors import InvalidParamsError
+from a2a.utils.task import (
+    ListTasksCursor,
+    decode_list_tasks_cursor,
+    encode_list_tasks_cursor,
+    validate_page_size,
+)
+from google.protobuf.json_format import MessageToDict, ParseDict
 from loguru import logger
 from psycopg.types.json import Json
 
@@ -32,6 +43,40 @@ if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
 
     from dao_ai.config import AppConfig, DatabaseModel
+
+
+def _list_sort_key(task: Task) -> tuple[bool, int, str]:
+    """``ListTasks`` sort key: ``(has timestamp, timestamp, id)``, sorted descending.
+
+    Mirrors the ordering of :class:`a2a.server.tasks.InMemoryTaskStore`.
+    """
+    has_timestamp = task.HasField("status") and task.status.HasField("timestamp")
+    return (
+        has_timestamp,
+        task.status.timestamp.ToNanoseconds() if has_timestamp else 0,
+        task.id,
+    )
+
+
+def _cursor_for(task: Task) -> ListTasksCursor:
+    has_timestamp, timestamp_ns, task_id = _list_sort_key(task)
+    return ListTasksCursor(
+        timestamp_ns=timestamp_ns if has_timestamp else None, task_id=task_id
+    )
+
+
+def _task_from_json(payload: Any) -> Task:
+    """Decode a stored ``task_json`` document into a protocol-1.0 :class:`Task`.
+
+    Rows written before the a2a-sdk 1.x upgrade hold protocol-0.3 JSON
+    (``kind: "task"``, lowercase state names). Those are converted through the
+    SDK's v0.3 compatibility types so existing tasks stay readable.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("A2A task row is not a JSON object")
+    if payload.get("kind") == "task":
+        return conversions_v03.to_core_task(types_v03.Task.model_validate(payload))
+    return ParseDict(payload, Task(), ignore_unknown_fields=True)
 
 
 class LakebaseTaskStore(TaskStore):
@@ -125,6 +170,7 @@ class LakebaseTaskStore(TaskStore):
     ) -> None:
         """Upsert a task by ``task_id``."""
         await self.ensure_schema()
+        state = TaskState.Name(task.status.state)
         sql = f"""
         INSERT INTO {self.table_name} (task_id, context_id, state, task_json)
         VALUES (%s, %s, %s, %s)
@@ -139,8 +185,8 @@ class LakebaseTaskStore(TaskStore):
             (
                 task.id,
                 task.context_id,
-                task.status.state.value,
-                Json(task.model_dump(mode="json")),
+                state,
+                Json(MessageToDict(task)),
             ),
         )
         logger.debug(
@@ -148,7 +194,7 @@ class LakebaseTaskStore(TaskStore):
             table=self.table_name,
             task_id=task.id,
             context_id=task.context_id,
-            state=task.status.state.value,
+            state=state,
         )
 
     @mlflow.trace(name="a2a.task_store.get", span_type="INTERNAL")
@@ -167,14 +213,78 @@ class LakebaseTaskStore(TaskStore):
                 task_id=task_id,
             )
             return None
-        task = Task.model_validate(rows[0]["task_json"])
+        task = _task_from_json(rows[0]["task_json"])
         logger.trace(
             "A2A task store hit",
             table=self.table_name,
             task_id=task_id,
-            state=task.status.state.value,
+            state=TaskState.Name(task.status.state),
         )
         return task
+
+    @mlflow.trace(name="a2a.task_store.list", span_type="INTERNAL")
+    async def list(
+        self,
+        params: ListTasksRequest,
+        context: "Optional[ServerCallContext]" = None,
+    ) -> ListTasksResponse:
+        """Page through stored tasks with the same semantics as the in-memory store.
+
+        ``context_id`` is applied in SQL. ``status`` and
+        ``status_timestamp_after`` are applied in Python because the stored
+        state column can hold legacy values, and the timestamp lives inside
+        the task JSON. Each call therefore reads every task for the context.
+        """
+        await self.ensure_schema()
+        if params.context_id:
+            rows = await self.database.aexecute_query(
+                f"SELECT task_json FROM {self.table_name} WHERE context_id = %s",
+                (params.context_id,),
+            )
+        else:
+            rows = await self.database.aexecute_query(
+                f"SELECT task_json FROM {self.table_name}"
+            )
+        tasks = [_task_from_json(row["task_json"]) for row in rows]
+
+        if params.status != TaskState.TASK_STATE_UNSPECIFIED:
+            tasks = [task for task in tasks if task.status.state == params.status]
+        if params.HasField("status_timestamp_after"):
+            cutoff_ns = params.status_timestamp_after.ToNanoseconds()
+            tasks = [
+                task
+                for task in tasks
+                if task.status.HasField("timestamp")
+                and task.status.timestamp.ToNanoseconds() >= cutoff_ns
+            ]
+        tasks.sort(key=_list_sort_key, reverse=True)
+
+        total_size = len(tasks)
+        start_idx = 0
+        if params.page_token:
+            cursor = decode_list_tasks_cursor(params.page_token)
+            if cursor is None:
+                raise InvalidParamsError(message="Invalid page token")
+            after = cursor.sort_key()
+            start_idx = next(
+                (i for i, task in enumerate(tasks) if _list_sort_key(task) < after),
+                total_size,
+            )
+
+        page_size = params.page_size or DEFAULT_LIST_TASKS_PAGE_SIZE
+        validate_page_size(page_size)
+        end_idx = start_idx + page_size
+        next_page_token = (
+            encode_list_tasks_cursor(_cursor_for(tasks[end_idx - 1]))
+            if end_idx < total_size
+            else ""
+        )
+        return ListTasksResponse(
+            next_page_token=next_page_token,
+            tasks=tasks[start_idx:end_idx],
+            total_size=total_size,
+            page_size=page_size,
+        )
 
     @mlflow.trace(name="a2a.task_store.delete", span_type="INTERNAL")
     async def delete(

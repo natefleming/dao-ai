@@ -61,22 +61,17 @@ import httpx
 import mlflow
 import nest_asyncio
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
-from a2a.client.helpers import create_text_message_object
+from a2a.helpers import get_text_parts, new_text_message
 from a2a.types import (
     AgentCard,
     Message,
-    Part,
     Role,
+    SendMessageRequest,
+    StreamResponse,
     Task,
-    TaskArtifactUpdateEvent,
     TaskState,
-    TaskStatusUpdateEvent,
-    TextPart,
 )
-from a2a.utils.constants import (
-    AGENT_CARD_WELL_KNOWN_PATH,
-    PREV_AGENT_CARD_WELL_KNOWN_PATH,
-)
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from langchain.tools import ToolRuntime
 from langchain_core.tools import InjectedToolArg, StructuredTool
 from loguru import logger
@@ -148,6 +143,10 @@ _DEFAULT_DESCRIPTION: str = dedent("""
 """).strip()
 
 _EMPTY_REPLY_SENTINEL: str = "(no agent response)"
+
+# Pre-0.3 discovery path. The a2a-sdk 1.x constants no longer export it, but
+# remote agents built on older SDKs still publish here.
+PREV_AGENT_CARD_WELL_KNOWN_PATH: str = "/.well-known/agent.json"
 
 
 def create_a2a_agent_tool(
@@ -604,7 +603,9 @@ async def _invoke_a2a(
     retry_reason: Optional[str] = None
     should_retry: bool = context_id is not None and (
         reply == _EMPTY_REPLY_SENTINEL
-        or (terminal_state == TaskState.failed and "context" in reply.lower())
+        or (
+            terminal_state == TaskState.TASK_STATE_FAILED and "context" in reply.lower()
+        )
     )
 
     if should_retry:
@@ -652,7 +653,7 @@ async def _send_once(
     streaming: bool,
     timeout_seconds: int,
     tool_span: Any,
-) -> tuple[str, Optional[TaskState]]:
+) -> tuple[str, Optional[int]]:
     """Make one full A2A round-trip: resolve card, send message, drain stream.
 
     Wrapped in a caller-supplied span name so each attempt in the outer
@@ -688,44 +689,48 @@ async def _send_once(
             span.set_attribute(ATTR_A2A_CARD_PATH_USED, card_path_used)
             if card.name:
                 span.set_attribute(ATTR_A2A_AGENT_NAME, card.name)
-            if getattr(card, "version", None):
-                span.set_attribute(ATTR_A2A_AGENT_VERSION, str(card.version))
+            if card.version:
+                span.set_attribute(ATTR_A2A_AGENT_VERSION, card.version)
             if tool_span:
                 if card.name:
                     tool_span.set_attribute(ATTR_A2A_AGENT_NAME, card.name)
-                if getattr(card, "version", None):
-                    tool_span.set_attribute(ATTR_A2A_AGENT_VERSION, str(card.version))
+                if card.version:
+                    tool_span.set_attribute(ATTR_A2A_AGENT_VERSION, card.version)
                 tool_span.set_attribute(ATTR_A2A_CARD_PATH_USED, card_path_used)
 
             logger.info(
                 "Resolved A2A agent card",
                 card_path=card_path_used,
                 agent_name=card.name,
-                agent_version=getattr(card, "version", None),
+                agent_version=card.version,
             )
 
             client = ClientFactory(
                 ClientConfig(streaming=streaming, httpx_client=http_client)
             ).create(card)
 
-            message: Message = create_text_message_object(
-                role=Role.user, content=prompt
+            message: Message = new_text_message(
+                prompt, context_id=context_id, role=Role.ROLE_USER
             )
-            if context_id:
-                message.context_id = context_id
             if metadata:
-                message.metadata = dict(metadata)
+                message.metadata.update(metadata)
 
-            reply, terminal_state = await _drain_stream(client, message)
+            reply, terminal_state = await _drain_stream(
+                client, SendMessageRequest(message=message)
+            )
 
         span.set_outputs(
             {
                 "reply_chars": len(reply),
-                "terminal_state": (terminal_state.value if terminal_state else None),
+                "terminal_state": (
+                    TaskState.Name(terminal_state) if terminal_state else None
+                ),
             }
         )
         if terminal_state:
-            span.set_attribute(ATTR_A2A_STREAM_TERMINAL_STATE, terminal_state.value)
+            span.set_attribute(
+                ATTR_A2A_STREAM_TERMINAL_STATE, TaskState.Name(terminal_state)
+            )
     return reply, terminal_state
 
 
@@ -782,15 +787,16 @@ async def _resolve_card(
 
 @mlflow.trace(name="a2a_agent_parse_stream")
 async def _drain_stream(
-    client: Any, message: Message
-) -> tuple[str, Optional[TaskState]]:
+    client: Any, request: SendMessageRequest
+) -> tuple[str, Optional[int]]:
     """Drain the A2A event stream and aggregate agent text.
 
-    The ``Client.send_message`` iterator yields either a ``Message`` (an
-    inline agent message) or a ``(Task, UpdateEvent)`` tuple describing a
-    Task snapshot plus the latest streaming update. Text is extracted from:
+    ``Client.send_message`` yields one :class:`StreamResponse` per event; its
+    ``payload`` oneof is one of ``message`` (an inline agent message),
+    ``task`` (a Task snapshot), ``status_update``, or ``artifact_update``.
+    Text is extracted from:
 
-    - ``Message.parts`` when ``role == agent``,
+    - ``Message.parts`` when ``role == ROLE_AGENT``,
     - ``TaskArtifactUpdateEvent.artifact.parts``,
     - ``TaskStatusUpdateEvent.status.message.parts`` when the status message
       is authored by the agent,
@@ -810,59 +816,60 @@ async def _drain_stream(
     agent_events = 0
     task_events = 0
     non_text_parts = 0
-    terminal_state: Optional[TaskState] = None
+    terminal_state: Optional[int] = None
     last_task: Optional[Task] = None
 
-    async for event in client.send_message(message):
+    async for event in client.send_message(request):
         total_events += 1
-        if isinstance(event, Message):
-            if event.role == Role.agent:
-                agent_events += 1
-                pieces.extend(_parts_text(event.parts))
-                non_text_parts += _parts_non_text_count(event.parts)
+        if not isinstance(event, StreamResponse):
             continue
-
-        if isinstance(event, tuple) and len(event) == 2:
-            task_obj, update = event
+        payload = event.WhichOneof("payload")
+        if payload == "message":
+            if event.message.role == Role.ROLE_AGENT:
+                agent_events += 1
+                pieces.extend(get_text_parts(event.message.parts))
+                non_text_parts += _non_text_count(event.message.parts)
+        elif payload == "task":
             task_events += 1
-            if isinstance(task_obj, Task):
-                last_task = task_obj
-                terminal_state = task_obj.status.state if task_obj.status else None
-            if isinstance(update, TaskArtifactUpdateEvent):
-                pieces.extend(_parts_text(update.artifact.parts))
-                non_text_parts += _parts_non_text_count(update.artifact.parts)
-            elif isinstance(update, TaskStatusUpdateEvent):
-                status_msg = update.status.message if update.status else None
-                if status_msg and status_msg.role == Role.agent:
-                    pieces.extend(_parts_text(status_msg.parts))
-                    non_text_parts += _parts_non_text_count(status_msg.parts)
-                if update.status and update.status.state:
-                    terminal_state = update.status.state
+            last_task = event.task
+            if event.task.status.state != TaskState.TASK_STATE_UNSPECIFIED:
+                terminal_state = event.task.status.state
+        elif payload == "artifact_update":
+            task_events += 1
+            pieces.extend(get_text_parts(event.artifact_update.artifact.parts))
+            non_text_parts += _non_text_count(event.artifact_update.artifact.parts)
+        elif payload == "status_update":
+            task_events += 1
+            status = event.status_update.status
+            if status.HasField("message") and status.message.role == Role.ROLE_AGENT:
+                pieces.extend(get_text_parts(status.message.parts))
+                non_text_parts += _non_text_count(status.message.parts)
+            if status.state != TaskState.TASK_STATE_UNSPECIFIED:
+                terminal_state = status.state
 
     # If the server only sent a terminal Task (no per-event Messages or
     # artifact updates), harvest from its artifacts and status message.
     if not pieces and last_task is not None:
-        for artifact in last_task.artifacts or []:
-            pieces.extend(_parts_text(artifact.parts))
-            non_text_parts += _parts_non_text_count(artifact.parts)
-        if last_task.status and last_task.status.message:
+        for artifact in last_task.artifacts:
+            pieces.extend(get_text_parts(artifact.parts))
+            non_text_parts += _non_text_count(artifact.parts)
+        if last_task.status.HasField("message"):
             status_msg = last_task.status.message
-            if status_msg.role == Role.agent:
-                pieces.extend(_parts_text(status_msg.parts))
-                non_text_parts += _parts_non_text_count(status_msg.parts)
+            if status_msg.role == Role.ROLE_AGENT:
+                pieces.extend(get_text_parts(status_msg.parts))
+                non_text_parts += _non_text_count(status_msg.parts)
 
     reply: str = "".join(pieces) if pieces else _EMPTY_REPLY_SENTINEL
 
-    if last_task is not None and last_task.status is not None:
-        if last_task.status.state == TaskState.failed:
-            detail: str = reply if pieces else "(no error detail)"
-            logger.warning(
-                "A2A agent reported failure",
-                task_id=getattr(last_task, "id", None),
-                state=last_task.status.state.value,
-                detail=detail[:500],
-            )
-            reply = f"A2A agent reported failure: {detail}"
+    if last_task is not None and last_task.status.state == TaskState.TASK_STATE_FAILED:
+        detail: str = reply if pieces else "(no error detail)"
+        logger.warning(
+            "A2A agent reported failure",
+            task_id=last_task.id or None,
+            state=TaskState.Name(last_task.status.state),
+            detail=detail[:500],
+        )
+        reply = f"A2A agent reported failure: {detail}"
 
     span = mlflow.get_current_active_span()
     if span:
@@ -870,28 +877,17 @@ async def _drain_stream(
         span.set_attribute(ATTR_A2A_STREAM_AGENT_EVENTS, agent_events)
         span.set_attribute(ATTR_A2A_STREAM_TASK_EVENTS, task_events)
         span.set_attribute(ATTR_A2A_STREAM_NON_TEXT_PARTS, non_text_parts)
-        if last_task is not None and getattr(last_task, "id", None):
-            span.set_attribute(ATTR_A2A_TASK_ID, str(last_task.id))
+        if last_task is not None and last_task.id:
+            span.set_attribute(ATTR_A2A_TASK_ID, last_task.id)
         if terminal_state:
-            span.set_attribute(ATTR_A2A_STREAM_TERMINAL_STATE, terminal_state.value)
+            span.set_attribute(
+                ATTR_A2A_STREAM_TERMINAL_STATE, TaskState.Name(terminal_state)
+            )
         span.set_attribute(ATTR_A2A_RESPONSE_CHARS, len(reply))
 
     return reply, terminal_state
 
 
-def _parts_text(parts: list[Part]) -> list[str]:
-    out: list[str] = []
-    for part in parts or []:
-        inner = getattr(part, "root", part)
-        if isinstance(inner, TextPart) and inner.text:
-            out.append(inner.text)
-    return out
-
-
-def _parts_non_text_count(parts: list[Part]) -> int:
-    count: int = 0
-    for part in parts or []:
-        inner = getattr(part, "root", part)
-        if not isinstance(inner, TextPart):
-            count += 1
-    return count
+def _non_text_count(parts: Any) -> int:
+    """Count parts that are not text (file, data, or url parts)."""
+    return sum(1 for part in parts if part.WhichOneof("content") != "text")

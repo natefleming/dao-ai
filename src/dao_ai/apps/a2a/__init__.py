@@ -1,12 +1,14 @@
 """Google A2A (Agent2Agent) protocol support for dao-ai Databricks Apps.
 
-When a dao-ai agent is deployed to Databricks Apps, this package mounts a
-fully spec-compliant A2A v0.3 endpoint alongside the existing OpenAI
-Responses contract:
+When a dao-ai agent is deployed to Databricks Apps, this package mounts an
+A2A endpoint alongside the existing OpenAI Responses contract:
 
-* ``GET  /.well-known/agent-card.json``  — Agent Card discovery.
-* ``POST /a2a``                          — JSON-RPC 2.0 (``message/send``,
-  ``message/stream``, ``tasks/get``, ``tasks/cancel``, ``tasks/list``).
+* ``GET  /.well-known/agent-card.json``  — Agent Card discovery. Advertises
+  a 1.0 and a 0.3 JSON-RPC interface, plus the legacy 0.3 top-level fields.
+* ``POST /a2a``                          — JSON-RPC 2.0. Serves protocol 1.0
+  (``SendMessage``, ``SendStreamingMessage``, ``GetTask``, ``ListTasks``,
+  ``CancelTask``) and protocol 0.3 (``message/send``, ``message/stream``,
+  ``tasks/get``, ``tasks/cancel``) on the same endpoint.
 
 Both contracts share the same :class:`langgraph.graph.state.CompiledStateGraph`
 instance (via :meth:`dao_ai.config.AppConfig.as_graph`) and the same

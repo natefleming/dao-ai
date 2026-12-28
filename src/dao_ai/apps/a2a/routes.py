@@ -10,18 +10,24 @@ The routes added are:
 
 * ``GET  /.well-known/agent-card.json`` — public Agent Card.
 * ``POST /a2a``                          — A2A JSON-RPC 2.0 entrypoint.
+  Accepts both protocol 1.0 methods (``SendMessage``, ...) and protocol
+  0.3 methods (``message/send``, ...) on the same endpoint.
 
-a2a-sdk's :class:`A2AFastAPIApplication.add_routes_to_app` does the
-heavy lifting; we just plug in our :class:`A2AAgentExecutor`,
-:class:`TaskStore`, and the derived Agent Card.
+The a2a-sdk route factories (``create_agent_card_routes`` /
+``create_jsonrpc_routes``) do the heavy lifting; we plug in our
+:class:`A2AAgentExecutor`, :class:`TaskStore`, and the derived Agent Card.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from a2a.server.apps import A2AFastAPIApplication
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import (
+    add_a2a_routes_to_fastapi,
+    create_agent_card_routes,
+    create_jsonrpc_routes,
+)
 from loguru import logger
 
 from dao_ai.apps.a2a.agent_card import (
@@ -46,7 +52,7 @@ def mount_a2a_routes(app: "FastAPI", config: "AppConfig") -> bool:
     and returns ``False``. Otherwise wires the executor, task store, and
     Agent Card, and returns ``True``.
 
-    Idempotency: a2a-sdk's ``add_routes_to_app`` registers concrete paths
+    Idempotency: a2a-sdk's ``add_a2a_routes_to_fastapi`` registers concrete paths
     and will collide if called twice. Callers should call this once at
     app startup.
     """
@@ -61,16 +67,19 @@ def mount_a2a_routes(app: "FastAPI", config: "AppConfig") -> bool:
     handler = DefaultRequestHandler(
         agent_executor=executor,
         task_store=task_store,
+        agent_card=agent_card,
     )
 
-    application = A2AFastAPIApplication(
-        agent_card=agent_card,
-        http_handler=handler,
-    )
-    application.add_routes_to_app(
+    add_a2a_routes_to_fastapi(
         app,
-        agent_card_url=DEFAULT_AGENT_CARD_PATH,
-        rpc_url=DEFAULT_A2A_RPC_PATH,
+        agent_card_routes=create_agent_card_routes(
+            agent_card, card_url=DEFAULT_AGENT_CARD_PATH
+        ),
+        jsonrpc_routes=create_jsonrpc_routes(
+            handler,
+            rpc_url=DEFAULT_A2A_RPC_PATH,
+            enable_v0_3_compat=True,
+        ),
     )
 
     logger.success(

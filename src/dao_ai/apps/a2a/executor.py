@@ -13,8 +13,8 @@ resume.
 
 Semantic mappings:
 
-* A2A ``Message.parts`` → LangGraph ``state.messages``. ``TextPart``s
-  become a single user message (joined by ``\\n``). ``DataPart``s are
+* A2A ``Message.parts`` → LangGraph ``state.messages``. Text parts
+  become a single user message (joined by ``\\n``). Data parts are
   merged into ``custom_inputs`` so the canonical
   ``custom_inputs.decisions`` HITL resume contract Just Works™.
 * ``RequestContext.context_id`` → LangGraph ``thread_id`` (the dao-ai
@@ -23,10 +23,10 @@ Semantic mappings:
   :class:`DefaultCallContextBuilder`) → ``configurable.headers`` so OBO
   flows the same way it does in the Responses path.
 * LangGraph terminal ``AIMessage`` → A2A ``TaskArtifactUpdateEvent`` with
-  ``TextPart`` (and optional ``DataPart`` when ``structured_response``
+  a text part (and an optional data part when ``structured_response``
   is present).
-* LangGraph ``interrupt()`` → A2A ``TaskState.input_required`` with the
-  interrupt payload as a ``DataPart`` so machine clients can act on it
+* LangGraph ``interrupt()`` → A2A ``TaskState.TASK_STATE_INPUT_REQUIRED``
+  with the interrupt payload as a data part so machine clients can act on it
   programmatically.
 """
 
@@ -34,10 +34,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
+from a2a.helpers import (
+    get_data_parts,
+    get_text_parts,
+    new_data_part,
+    new_task,
+    new_text_part,
+)
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
-from a2a.types import DataPart, Part, TextPart
+from a2a.types import Part, TaskState
 from langgraph.errors import GraphInterrupt
 from langgraph.graph.state import CompiledStateGraph
 from loguru import logger
@@ -109,10 +116,18 @@ class A2AAgentExecutor(AgentExecutor):
             context_id=context_id,
         )
 
-        # Surface a 'submitted' event for brand-new tasks so streaming
-        # clients see the lifecycle start.
+        # a2a-sdk 1.x requires the first event for a new task to be the Task
+        # itself. Enqueue it as SUBMITTED, with the user message as history,
+        # so streaming clients see the lifecycle start.
         if is_new_task:
-            await updater.submit()
+            await event_queue.enqueue_event(
+                new_task(
+                    task_id=task_id,
+                    context_id=context_id,
+                    state=TaskState.TASK_STATE_SUBMITTED,
+                    history=[context.message] if context.message else [],
+                )
+            )
         await updater.start_work()
 
         try:
@@ -149,13 +164,9 @@ class A2AAgentExecutor(AgentExecutor):
                 await updater.complete(
                     message=updater.new_agent_message(
                         parts=[
-                            Part(
-                                root=TextPart(
-                                    text=(
-                                        "❌ Invalid Response\n\n"
-                                        f"{turn.validation_error_message}"
-                                    )
-                                )
+                            new_text_part(
+                                "❌ Invalid Response\n\n"
+                                f"{turn.validation_error_message}"
                             )
                         ]
                     )
@@ -209,7 +220,7 @@ class A2AAgentExecutor(AgentExecutor):
             )
             await updater.failed(
                 message=updater.new_agent_message(
-                    parts=[Part(root=TextPart(text=f"Agent error: {exc}"))]
+                    parts=[new_text_part(f"Agent error: {exc}")]
                 )
             )
 
@@ -236,25 +247,22 @@ class A2AAgentExecutor(AgentExecutor):
         """Translate the A2A request into a LangGraph messages list and
         a merged ``custom_inputs`` dict.
 
-        TextPart parts are concatenated into a single user message; DataPart
-        payloads are merged into ``custom_inputs``. Any
-        ``configurable``/``decisions`` keys in the DataPart are preserved
+        Text parts are concatenated into a single user message; data parts
+        are merged into ``custom_inputs``. Any
+        ``configurable``/``decisions`` keys in a data part are preserved
         verbatim so the dao-ai HITL contract works.
         """
         message = context.message
         if message is None:
             return [], {}
 
-        text_chunks: list[str] = []
+        text_chunks: list[str] = [
+            text for text in get_text_parts(message.parts) if text
+        ]
         custom_inputs: dict[str, Any] = {}
-        for part in message.parts or []:
-            inner = part.root if hasattr(part, "root") else part
-            if isinstance(inner, TextPart):
-                if inner.text:
-                    text_chunks.append(inner.text)
-            elif isinstance(inner, DataPart):
-                if inner.data:
-                    custom_inputs.update(inner.data)
+        for data in get_data_parts(message.parts):
+            if isinstance(data, dict) and data:
+                custom_inputs.update(data)
             # FilePart is intentionally not handled in Phase 1.
 
         messages: list[dict[str, Any]] = []
@@ -277,13 +285,9 @@ class A2AAgentExecutor(AgentExecutor):
         thread_id = context.context_id
 
         headers: dict[str, str] = {}
-        call_context = getattr(context, "call_context", None)
-        if call_context is not None:
-            state_headers = (
-                call_context.state.get("headers") if call_context.state else None
-            )
-            if isinstance(state_headers, dict):
-                headers.update(state_headers)
+        state_headers = context.call_context.state.get("headers")
+        if isinstance(state_headers, dict):
+            headers.update(state_headers)
         configurable = (
             custom_inputs.get("configurable")
             if isinstance(custom_inputs, dict)
@@ -322,7 +326,7 @@ class A2AAgentExecutor(AgentExecutor):
         self, updater: TaskUpdater, interrupts: list[Any]
     ) -> None:
         """Emit a terminal ``input-required`` status with the interrupt
-        payload as a ``DataPart`` for machine clients."""
+        payload as a data part for machine clients."""
         payload = [self._interrupt_to_dict(i) for i in interrupts]
         logger.info(
             "A2A: emitting input-required",
@@ -330,18 +334,10 @@ class A2AAgentExecutor(AgentExecutor):
             context_id=updater.context_id,
             interrupts_count=len(payload),
         )
+        interrupt_part = new_data_part({"interrupts": payload})
+        interrupt_part.metadata.update({"reason": "human-in-the-loop"})
         await updater.requires_input(
-            message=updater.new_agent_message(
-                parts=[
-                    Part(
-                        root=DataPart(
-                            data={"interrupts": payload},
-                            metadata={"reason": "human-in-the-loop"},
-                        )
-                    )
-                ]
-            ),
-            final=True,
+            message=updater.new_agent_message(parts=[interrupt_part]),
         )
 
     def _interrupt_to_dict(self, interrupt: Any) -> dict[str, Any]:
@@ -378,24 +374,24 @@ class A2AAgentExecutor(AgentExecutor):
                 content = getattr(last, "content", None)
                 text = self._coerce_message_text(content)
                 if text:
-                    parts.append(Part(root=TextPart(text=text)))
+                    parts.append(new_text_part(text))
 
-            # Surface structured_response as a DataPart so machine clients
+            # Surface structured_response as a data part so machine clients
             # can consume the typed output without re-parsing the text.
             structured = response.get("structured_response")
             if structured is not None:
                 data = self._coerce_structured(structured)
                 if data is not None:
-                    parts.append(Part(root=DataPart(data=data)))
+                    parts.append(new_data_part(data))
 
         if not parts:
-            parts.append(Part(root=TextPart(text="")))
+            parts.append(new_text_part(""))
 
         logger.debug(
             "A2A: emitting terminal artifact",
             task_id=updater.task_id,
             context_id=updater.context_id,
-            part_kinds=[type(p.root).__name__ for p in parts],
+            part_kinds=[part.WhichOneof("content") for part in parts],
         )
         await updater.add_artifact(
             parts=parts,

@@ -18,16 +18,32 @@ derivation). End-to-end stream-drain coverage already lives in
 side; here we just validate the **client tool** factory.
 """
 
+import asyncio
+from typing import AsyncIterator
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
+from a2a.types import (
+    Artifact,
+    Part,
+    Role,
+    SendMessageRequest,
+    StreamResponse,
+    Task,
+    TaskArtifactUpdateEvent,
+    TaskState,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+)
 
 from dao_ai.config import DatabricksAppModel
 from dao_ai.state import Context
 from dao_ai.tools.a2a_agent import (
+    _EMPTY_REPLY_SENTINEL,
     _VALID_AUTH_MODES,
     _app_sp_headers,
     _coerce_app,
+    _drain_stream,
     _forwarded_user_token_headers,
     _no_auth_headers,
     create_a2a_agent_tool,
@@ -286,3 +302,91 @@ def test_valid_auth_modes_includes_new_modes() -> None:
     assert "databricks_app_sp" in _VALID_AUTH_MODES
     # Existing modes remain.
     assert {"bearer", "gcp_service_account", "none"}.issubset(set(_VALID_AUTH_MODES))
+
+
+# ---------------------------------------------------------------------------
+# Stream draining (protocol 1.x StreamResponse events)
+# ---------------------------------------------------------------------------
+
+
+class _FakeClient:
+    """Stands in for an a2a-sdk ``Client``: yields a fixed event sequence."""
+
+    def __init__(self, events: list[StreamResponse]) -> None:
+        self._events = events
+
+    def send_message(
+        self, request: SendMessageRequest
+    ) -> AsyncIterator[StreamResponse]:
+        async def _gen() -> AsyncIterator[StreamResponse]:
+            for event in self._events:
+                yield event
+
+        return _gen()
+
+
+def _request() -> SendMessageRequest:
+    request = SendMessageRequest()
+    request.message.role = Role.ROLE_USER
+    request.message.parts.add().text = "hi"
+    return request
+
+
+def _drain(events: list[StreamResponse]) -> tuple[str, int | None]:
+    return asyncio.run(_drain_stream(_FakeClient(events), _request()))
+
+
+def test_drain_stream_joins_artifact_text_and_reports_terminal_state() -> None:
+    events = [
+        StreamResponse(
+            artifact_update=TaskArtifactUpdateEvent(
+                artifact=Artifact(parts=[Part(text="hel")])
+            )
+        ),
+        StreamResponse(
+            artifact_update=TaskArtifactUpdateEvent(
+                artifact=Artifact(parts=[Part(text="lo")])
+            )
+        ),
+        StreamResponse(
+            status_update=TaskStatusUpdateEvent(
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED)
+            )
+        ),
+    ]
+    reply, terminal = _drain(events)
+    assert reply == "hello"
+    assert terminal == TaskState.TASK_STATE_COMPLETED
+
+
+def test_drain_stream_reports_failed_task_with_detail() -> None:
+    events = [
+        StreamResponse(
+            task=Task(
+                id="t-1",
+                context_id="c-1",
+                status=TaskStatus(state=TaskState.TASK_STATE_FAILED),
+            )
+        ),
+    ]
+    reply, terminal = _drain(events)
+    assert reply == "A2A agent reported failure: (no error detail)"
+    assert terminal == TaskState.TASK_STATE_FAILED
+
+
+def test_drain_stream_harvests_terminal_task_when_no_incremental_text() -> None:
+    task = Task(
+        id="t-2",
+        context_id="c-2",
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        artifacts=[Artifact(parts=[Part(text="from snapshot")])],
+    )
+    reply, terminal = _drain([StreamResponse(task=task)])
+    assert reply == "from snapshot"
+    assert terminal == TaskState.TASK_STATE_COMPLETED
+
+
+def test_drain_stream_empty_stream_returns_sentinel() -> None:
+    reply, terminal = _drain([])
+    assert reply == _EMPTY_REPLY_SENTINEL
+    assert terminal is None

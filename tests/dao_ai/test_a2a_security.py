@@ -15,7 +15,6 @@ import pytest
 from a2a.types import (
     APIKeySecurityScheme,
     HTTPAuthSecurityScheme,
-    In,
     OAuth2SecurityScheme,
     OpenIdConnectSecurityScheme,
 )
@@ -26,6 +25,7 @@ from dao_ai.apps.a2a.security import (
     BEARER_DATABRICKS_OBO,
     BEARER_DATABRICKS_PAT,
     api_key_header,
+    normalize_security_scheme,
     oauth2_databricks_authorization_code,
     oauth2_databricks_client_credentials,
     oauth2_databricks_obo,
@@ -83,7 +83,7 @@ def test_api_key_header_factory():
     scheme = api_key_header("X-Custom-Key")
     assert isinstance(scheme, APIKeySecurityScheme)
     assert scheme.name == "X-Custom-Key"
-    assert scheme.in_ == In.header
+    assert scheme.location == "header"
 
 
 @pytest.mark.unit
@@ -143,7 +143,7 @@ def test_host_resolution_strips_trailing_slash():
 
 @pytest.mark.unit
 def test_host_resolution_uses_workspace_client():
-    """When `host` is omitted, WorkspaceClient().config.host wins (preferred over env var)."""
+    """When `host` is omitted, WorkspaceClient().config.host wins over the env var."""
     fake_client = type(
         "FakeWsClient",
         (),
@@ -191,6 +191,30 @@ def test_host_resolution_raises_when_unresolvable(monkeypatch):
 
 
 @pytest.mark.unit
+def test_normalize_security_scheme_accepts_v03_dict():
+    """A protocol-0.3 YAML-style dict is converted to the 1.x SecurityScheme wrapper."""
+    wrapped = normalize_security_scheme(
+        {"type": "apiKey", "in": "header", "name": "X-Foo"}
+    )
+    assert wrapped.HasField("api_key_security_scheme")
+    assert wrapped.api_key_security_scheme.location == "header"
+    assert wrapped.api_key_security_scheme.name == "X-Foo"
+
+
+@pytest.mark.unit
+def test_normalize_security_scheme_wraps_concrete_message():
+    wrapped = normalize_security_scheme(BEARER_DATABRICKS_PAT)
+    assert wrapped.HasField("http_auth_security_scheme")
+    assert wrapped.http_auth_security_scheme.scheme == "bearer"
+
+
+@pytest.mark.unit
+def test_normalize_security_scheme_rejects_unknown_type():
+    with pytest.raises(TypeError, match="A2A security scheme"):
+        normalize_security_scheme("bearer")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "scheme_factory",
     [
@@ -209,5 +233,5 @@ def test_scheme_round_trips_through_agent_card(scheme_factory):
     scheme = scheme_factory()
     cfg = _config_with_schemes({"x": scheme})
     card = build_agent_card(cfg)
-    assert card.security_schemes is not None
     assert "x" in card.security_schemes
+    assert card.security_schemes["x"].WhichOneof("scheme") is not None

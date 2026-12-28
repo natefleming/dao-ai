@@ -6,7 +6,7 @@ bodies.
 
 Covered:
 
-* Part extraction (TextPart, DataPart, mixed).
+* Part extraction (text parts, data parts, mixed).
 * OBO header propagation from ``call_context.state['headers']``.
 * Happy-path ``message/send`` → completed task with TextPart artifact.
 * Structured-response surfacing as a ``DataPart`` alongside the text artifact.
@@ -22,20 +22,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from a2a.auth.user import UnauthenticatedUser
+from a2a.helpers import new_data_part, new_text_part
 from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
-from a2a.server.events import EventQueue
+from a2a.server.events import EventQueueLegacy
 from a2a.types import (
-    DataPart,
     Message,
-    MessageSendParams,
     Part,
     Role,
+    SendMessageRequest,
+    Task,
     TaskArtifactUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
-    TextPart,
 )
+from google.protobuf.json_format import MessageToDict
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
@@ -80,18 +81,18 @@ def _make_context(
 ) -> RequestContext:
     parts: list[Part] = []
     if text is not None:
-        parts.append(Part(root=TextPart(text=text)))
+        parts.append(new_text_part(text))
     if data is not None:
-        parts.append(Part(root=DataPart(data=data)))
+        parts.append(new_data_part(data))
 
     message = Message(
         message_id="msg-1",
-        role=Role.user,
+        role=Role.ROLE_USER,
         parts=parts,
         context_id=context_id,
         task_id=task_id,
     )
-    params = MessageSendParams(message=message)
+    params = SendMessageRequest(message=message)
 
     call_context = ServerCallContext(
         user=UnauthenticatedUser(),
@@ -122,16 +123,11 @@ def _make_graph(
     return graph
 
 
-async def _drain(queue: EventQueue) -> list:
+def _drain(queue: EventQueueLegacy) -> list:
     """Drain all currently-enqueued events without blocking."""
-    import asyncio as _asyncio
-
     out: list = []
-    while True:
-        try:
-            out.append(await queue.dequeue_event(no_wait=True))
-        except _asyncio.QueueEmpty:
-            break
+    while not queue.queue.empty():
+        out.append(queue.queue.get_nowait())
     return out
 
 
@@ -139,20 +135,31 @@ def _run_execute(executor: A2AAgentExecutor, context: RequestContext) -> list:
     """Drive execute() to completion and return all emitted events."""
 
     async def _run() -> list:
-        queue = EventQueue()
+        queue = EventQueueLegacy()
         await executor.execute(context, queue)
-        return await _drain(queue)
+        return _drain(queue)
 
     return asyncio.run(_run())
 
 
 def _run_cancel(executor: A2AAgentExecutor, context: RequestContext) -> list:
     async def _run() -> list:
-        queue = EventQueue()
+        queue = EventQueueLegacy()
         await executor.cancel(context, queue)
-        return await _drain(queue)
+        return _drain(queue)
 
     return asyncio.run(_run())
+
+
+def _text_of(part: Part) -> str | None:
+    return part.text if part.HasField("text") else None
+
+
+def _data_of(part: Part) -> dict | None:
+    if not part.HasField("data"):
+        return None
+    data = MessageToDict(part.data)
+    return data if isinstance(data, dict) else None
 
 
 # ---------------------------------------------------------------------------
@@ -239,18 +246,17 @@ def test_execute_happy_path_emits_completed():
 
     events = _run_execute(executor, _make_context(text="hi"))
 
+    # A new task is announced as a Task snapshot in SUBMITTED state first.
+    assert isinstance(events[0], Task)
+    assert events[0].status.state == TaskState.TASK_STATE_SUBMITTED
     states = [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
-    assert TaskState.submitted in states
-    assert TaskState.working in states
-    assert TaskState.completed in states
-    assert states[-1] == TaskState.completed
+    assert TaskState.TASK_STATE_WORKING in states
+    assert TaskState.TASK_STATE_COMPLETED in states
+    assert states[-1] == TaskState.TASK_STATE_COMPLETED
 
     artifacts = [e for e in events if isinstance(e, TaskArtifactUpdateEvent)]
     assert len(artifacts) == 1
-    assert any(
-        getattr(p.root, "text", None) == "hello back"
-        for p in artifacts[0].artifact.parts
-    )
+    assert any(_text_of(p) == "hello back" for p in artifacts[0].artifact.parts)
 
 
 @pytest.mark.unit
@@ -268,9 +274,9 @@ def test_execute_emits_structured_response_as_data_part():
     artifacts = [e for e in events if isinstance(e, TaskArtifactUpdateEvent)]
     assert len(artifacts) == 1
     parts = artifacts[0].artifact.parts
-    data_parts = [p for p in parts if isinstance(p.root, DataPart)]
+    data_parts = [p for p in parts if _data_of(p) is not None]
     assert data_parts
-    assert data_parts[0].root.data == {"total": 42, "currency": "USD"}
+    assert _data_of(data_parts[0]) == {"total": 42, "currency": "USD"}
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +303,7 @@ def test_execute_hitl_resume_with_datapart_decisions():
     assert first_arg.resume == {"decisions": decisions}
 
     states = [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
-    assert states[-1] == TaskState.completed
+    assert states[-1] == TaskState.TASK_STATE_COMPLETED
 
 
 @pytest.mark.unit
@@ -320,17 +326,16 @@ def test_execute_emits_input_required_when_response_has_interrupt():
         e
         for e in events
         if isinstance(e, TaskStatusUpdateEvent)
-        and e.status.state == TaskState.input_required
+        and e.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     ]
     assert input_req_events
     input_req = input_req_events[0]
-    assert input_req.final is True
 
     msg = input_req.status.message
-    assert msg is not None
-    data_parts = [p for p in msg.parts if isinstance(p.root, DataPart)]
+    assert msg.parts
+    data_parts = [p for p in msg.parts if _data_of(p) is not None]
     assert data_parts
-    assert "interrupts" in data_parts[0].root.data
+    assert "interrupts" in _data_of(data_parts[0])
 
 
 @pytest.mark.unit
@@ -358,7 +363,7 @@ def test_execute_graph_interrupt_mid_invoke_emits_input_required():
     events = _run_execute(executor, _make_context(text="run"))
 
     states = [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
-    assert TaskState.input_required in states
+    assert TaskState.TASK_STATE_INPUT_REQUIRED in states
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +378,7 @@ def test_cancel_emits_canceled_state():
 
     events = _run_cancel(executor, _make_context(text=""))
     states = [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
-    assert states == [TaskState.canceled]
+    assert states == [TaskState.TASK_STATE_CANCELED]
 
 
 # ---------------------------------------------------------------------------
@@ -389,5 +394,5 @@ def test_execute_unexpected_exception_emits_failed():
 
     events = _run_execute(executor, _make_context(text="hi"))
     states = [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
-    assert TaskState.failed in states
-    assert states[-1] == TaskState.failed
+    assert TaskState.TASK_STATE_FAILED in states
+    assert states[-1] == TaskState.TASK_STATE_FAILED

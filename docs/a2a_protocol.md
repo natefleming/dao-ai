@@ -3,7 +3,8 @@
 ## Overview
 
 dao-ai agents deployed to **Databricks Apps** automatically expose
-[Google's A2A v0.3 protocol](https://a2a-protocol.org) alongside the
+[Google's A2A protocol](https://a2a-protocol.org) (1.0, and 0.3 for older
+clients) alongside the
 existing OpenAI Responses contract. The same agent — same configuration,
 same LangGraph, same checkpointer — answers both protocols on the same
 FastAPI app:
@@ -14,7 +15,7 @@ FastAPI app:
 | `POST /v1/responses*`                 | OpenAI Responses long-running (opt-in)   |
 | `POST /v1/chat/completions`           | OpenAI Chat Completions proxy            |
 | **`GET  /.well-known/agent-card.json`** | **A2A Agent Card discovery**           |
-| **`POST /a2a`**                       | **A2A JSON-RPC 2.0 (message/send, message/stream, tasks/get, tasks/list, tasks/cancel)** |
+| **`POST /a2a`**                       | **A2A JSON-RPC 2.0: 1.0 methods (SendMessage, SendStreamingMessage, GetTask, ListTasks, CancelTask) and 0.3 methods (message/send, message/stream, tasks/get, tasks/cancel) on the same endpoint** |
 
 Model Serving deployments only mount `/invocations` — A2A is Apps-only
 because the MLflow Model Serving runtime cannot serve arbitrary routes.
@@ -47,13 +48,14 @@ Agent Card automatically advertises:
   in `app.agents`. Each sub-agent's `name` and `description` are
   surfaced verbatim.
 - **`securitySchemes`** — a single `bearer` HTTP scheme, validated at
-  config-load time against a2a-sdk's typed `SecurityScheme` discriminated
-  union. The `bearerFormat` description is conditioned on
+  config-load time (the v0.3 YAML form is accepted and normalised to the
+  a2a-sdk 1.x `SecurityScheme`). The `bearerFormat` description is conditioned on
   `app.a2a.on_behalf_of_user` to tell A2A clients whether the deployment
   supports OBO. See [Security scheme recipes](#security-scheme-recipes)
   for ready-made Databricks-flavored schemes.
-- **`capabilities`** — streaming enabled, state transition history
-  enabled, push notifications disabled.
+- **`capabilities`** — streaming enabled, push notifications disabled.
+  The a2a-sdk 1.x capabilities object has no state-transition-history
+  flag, so `app.a2a.state_transition_history` is not advertised.
 
 Every field is overridable from config. See [Configuration](#configuration).
 
@@ -123,14 +125,14 @@ changes. The mapping is:
 | ----------------------------------------------- | -------------------------------------------------- |
 | `thread_id` / `conversation_id`                 | `contextId`                                        |
 | In-flight invocation                            | `Task` (`taskId`)                                  |
-| LangGraph `interrupt()` raised                  | `TaskStatusUpdateEvent(state=INPUT_REQUIRED, final=True)` with payload as `DataPart` |
-| `custom_inputs["decisions"]: list[Decision]`    | Resume `Message` carrying `DataPart` `{"decisions": [...]}` |
-| Free-text resume (existing LLM-parser path)     | Resume `Message` with only a `TextPart` — `handle_interrupt_response()` parses it the same way |
-| `custom_inputs` (arbitrary dict)                | `DataPart` on inbound `Message`                    |
+| LangGraph `interrupt()` raised                  | `TaskStatusUpdateEvent(state=TASK_STATE_INPUT_REQUIRED)` with payload as a data part |
+| `custom_inputs["decisions"]: list[Decision]`    | Resume `Message` carrying a data part `{"decisions": [...]}` |
+| Free-text resume (existing LLM-parser path)     | Resume `Message` with only a text part — `handle_interrupt_response()` parses it the same way |
+| `custom_inputs` (arbitrary dict)                | Data part on inbound `Message`                     |
 | OBO via `x-forwarded-access-token`              | Read from request headers; injected into `configurable.headers` (same as Responses path) |
-| Structured agent output                         | `TaskArtifactUpdateEvent` with `DataPart`          |
+| Structured agent output                         | `TaskArtifactUpdateEvent` with a data part         |
 | Streamed AIMessage chunks                       | `TaskStatusUpdateEvent(state=WORKING)`             |
-| Terminal AIMessage                              | `TaskStatusUpdateEvent(state=COMPLETED, final=True)` + final `TaskArtifactUpdateEvent` |
+| Terminal AIMessage                              | `TaskArtifactUpdateEvent` followed by `TaskStatusUpdateEvent(state=TASK_STATE_COMPLETED)` |
 
 ## Task persistence
 
@@ -187,14 +189,15 @@ The dao-ai HITL contract is preserved over A2A unchanged:
 1. The agent reaches a LangGraph `interrupt()` mid-execution.
 2. A2A emits a terminal `TaskStatusUpdateEvent` with
    `state=INPUT_REQUIRED`. The `status.message` body contains a
-   `DataPart` with `{"interrupts": [...]}` so machine clients can act
+   data part with `{"interrupts": [...]}` so machine clients can act
    on it programmatically.
 3. The client supplies the resume payload by sending another
-   `message/send` for the same `taskId` + `contextId`. Two shapes work:
-   * **Structured**: a `DataPart` with
+   `SendMessage` (or 0.3 `message/send`) for the same `taskId` +
+   `contextId`. Two shapes work:
+   * **Structured**: a data part with
      `{"decisions": [{"type": "approve"}, ...]}` — bypasses the LLM
      parser and is the canonical machine-to-machine contract.
-   * **Free-text**: a `TextPart` carrying a natural-language response.
+   * **Free-text**: a text part carrying a natural-language response.
      dao-ai's `handle_interrupt_response()` LLM parser converts it to
      decisions, same as on the Responses path.
 4. The agent resumes with `Command(resume={"decisions": ...})` and
@@ -204,7 +207,7 @@ The dao-ai HITL contract is preserved over A2A unchanged:
 
 Databricks Apps forwards the caller's bearer token via the
 `x-forwarded-access-token` header. dao-ai's A2A executor reads it from
-the FastAPI request (via a2a-sdk's `DefaultCallContextBuilder`) and
+the FastAPI request (via a2a-sdk's `DefaultServerCallContextBuilder`) and
 injects it into `configurable.headers`, exactly mirroring the
 Responses-path handler. Downstream tools (UC functions, AI Search,
 Genie, model invocations) that have `on_behalf_of_user: true` see the
@@ -265,9 +268,10 @@ flows, etc.), set `app.a2a.security_schemes` explicitly — see
 
 ## Security scheme recipes
 
-`A2AModel.security_schemes` is typed against a2a-sdk's
-`SecurityScheme` discriminated union, so any dict you write in YAML is
-validated at config-load time (malformed schemes fail at boot, not at
+`A2AModel.security_schemes` accepts the v0.3 YAML form (a dict with
+`type: apiKey`, `type: oauth2`, ...). Each value is validated and
+normalised to the a2a-sdk 1.x `SecurityScheme` at config-load time, so any
+dict you write in YAML is validated (malformed schemes fail at boot, not at
 first request). dao-ai ships ready-made schemes in
 `dao_ai.apps.a2a.security` for the most common Databricks-flavored
 cases.
@@ -426,7 +430,7 @@ See `examples/19_a2a_protocol/client/client.py` for a Python script that:
 2. Calls `message/send` and prints the artifact.
 3. Calls `message/stream` and prints each SSE event.
 4. Demonstrates a HITL flow: triggers an interrupt, then resumes with a
-   `DataPart` decisions payload.
+   data part decisions payload.
 
 And `examples/19_a2a_protocol/a2a_minimal.yaml` for the deploy-
 ready agent config.
@@ -445,22 +449,27 @@ opt-out is also a perf/cost-of-zero opt-out.
 
 ## Spec compliance
 
-dao-ai targets [A2A v0.3](https://a2a-protocol.org) (matching the
-installed `a2a-sdk` 0.3.x pin in dao-ai's `pyproject.toml`). The
-implementation passes the protocol's mandatory verbs:
+dao-ai targets [A2A 1.0](https://a2a-protocol.org) (the installed
+`a2a-sdk` 1.x pin in dao-ai's `pyproject.toml`) and also serves protocol
+0.3 clients on the same endpoint. The JSON-RPC binding implements the
+protocol's verbs in both versions:
 
-* `message/send` (single-shot)
-* `message/stream` (SSE)
-* `tasks/get`
-* `tasks/list`
-* `tasks/cancel`
-* `tasks/subscribe`
+* `SendMessage` / `message/send` (single-shot)
+* `SendStreamingMessage` / `message/stream` (SSE)
+* `GetTask` / `tasks/get`
+* `ListTasks` (1.0 only)
+* `CancelTask` / `tasks/cancel`
+* `SubscribeToTask` / `tasks/resubscribe`
+
+The Agent Card advertises a 1.0 and a 0.3 JSON-RPC interface at the same
+URL. Its top-level `url`, `protocolVersion` and `preferredTransport` fields
+are included so 0.3-only clients can find the endpoint.
 
 Out-of-scope for the initial release (defer to future work):
 
-* gRPC binding (HTTP + JSON-RPC over SSE is sufficient for v0.3 compliance).
-* Signed Agent Cards (an enterprise v1.0 feature; dao-ai pins to v0.3).
-* `FilePart` input/output (TextPart + DataPart are supported; FilePart
+* gRPC binding (HTTP + JSON-RPC over SSE is the only binding served).
+* Signed Agent Cards (dao-ai does not sign cards).
+* `FilePart` input/output (text and data parts are supported; FilePart
   is currently ignored on input).
 * Bridging the A2A `taskId` to the dao-ai long-running `response_id` —
   in Phase 1 they're parallel views over the same checkpointer state.
