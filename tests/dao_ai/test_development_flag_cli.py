@@ -1563,9 +1563,13 @@ class TestDeleteServingEndpoint:
 
     @staticmethod
     def _ms_config(endpoint: str | None = "my_ep") -> AppConfig:
+        class _RegisteredModel:
+            full_name = "main.default.my_app"
+
         class _App:
             name = "my_app"
             endpoint_name = endpoint
+            registered_model = _RegisteredModel()
 
         return AppConfig.model_construct(app=_App())
 
@@ -2001,6 +2005,12 @@ _MINIMAL_CONFIG_NO_TARGET = (
     "app:\n  name: my_app\n  agents:\n    - *g\n"
 )
 
+# Model Serving deploys a UC registered model, so its configs need one.
+_MINIMAL_MS_CONFIG = _MINIMAL_CONFIG_NO_TARGET + (
+    "  registered_model:\n    schema:\n      catalog_name: main\n"
+    "      schema_name: default\n    name: my_app\n"
+)
+
 
 @pytest.mark.unit
 class TestDeployAutoGenerate:
@@ -2205,7 +2215,8 @@ class TestDeployAutoGenerate:
         """`agent deploy --mode model_serving` (no --direct) now stages the thin
         MS Job bundle and runs the Job driver — it must NOT call create_agent/
         deploy_agent directly (that is the --direct path)."""
-        cfg = self._write_cfg(tmp_path)
+        cfg = tmp_path / "ms.yaml"
+        cfg.write_text(_MINIMAL_MS_CONFIG)
 
         sdk_calls: list[str] = []
         wrote: dict[str, bool] = {}
