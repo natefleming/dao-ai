@@ -2338,6 +2338,19 @@ class DatabricksProvider(ServiceProvider):
                     error=str(e),
                 )
 
+        if config.app.service_principal is None:
+            from dao_ai.providers.agentbricks import collect_agentbricks_stores
+
+            if collect_agentbricks_stores(config):
+                # The endpoint's auto-generated identity is not exposed by the
+                # API, so dao-ai cannot grant it on the stores.
+                logger.warning(
+                    "Agent Bricks stores are referenced but app.service_principal "
+                    "is not set; set it so dao-ai can grant WRITE on the stores, or "
+                    "grant the endpoint's identity manually",
+                    endpoint_name=endpoint_name,
+                )
+
         permissions: Sequence[dict[str, Any]] = config.app.permissions
 
         logger.debug(

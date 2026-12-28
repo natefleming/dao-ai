@@ -62,6 +62,13 @@ resources:
       project: ${var.lakebase_project}
       description: "Agent Bricks runtime store (invocations, events, results)"
 
+# Conversation state keyed by the durable session_id (= thread_id). Shares the
+# runtime database; omit for stateless invocations.
+memory: &memory
+  checkpointer:
+    name: durable_checkpointer
+    database: *runtime_db
+
 agents:
   assistant: &assistant
     name: assistant
@@ -79,6 +86,7 @@ app:
   - *assistant
 
   orchestration:
+    memory: *memory
     swarm:
       default_agent: *assistant
 

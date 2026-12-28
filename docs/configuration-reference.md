@@ -1840,7 +1840,7 @@ middleware:
       volume_path: string | null
       trigger: [string, int] | null      # e.g. ["tokens", 100000]
       keep: [string, int]                # Default: ["messages", 20]
-      history_path_prefix: string        # Default: /conversation_history
+      history_path_prefix: string        # Default: /conversation_history (must end in /conversation_history)
       truncate_args_trigger: [string, int] | null
       truncate_args_keep: [string, int]  # Default: ["messages", 20]
       truncate_args_max_length: int      # Default: 2000
