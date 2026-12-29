@@ -56,6 +56,11 @@ app:
       table: dao_ai_a2a_tasks
 ```
 
+Both stores scope tasks to the caller: on Databricks Apps, `GetTask`, `ListTasks`
+and `CancelTask` only see tasks created by the same authenticated user (keyed by
+email). A table from an earlier release gets an `owner` column on first use, and
+its existing rows are no longer visible to authenticated callers.
+
 ## Related
 
 - On-behalf-of-user identity: [`06_on_behalf_of_user/`](../06_on_behalf_of_user/)

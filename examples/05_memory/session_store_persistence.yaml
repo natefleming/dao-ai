@@ -16,8 +16,8 @@
 #
 # 2. MEMORY TOOLS — a first-class `agentbricks_memory` tool exposes the
 #    `remember` / `recall` / `forget` / `list_memories` tools backed by the
-#    Databricks Agents Managed Memory API. Memories are scoped to the calling
-#    user unless a fixed `actor` is configured. `tools:` narrows the set the
+#    Databricks Agents Managed Memory API. Memories are scoped to the verified
+#    calling user unless a fixed `actor` is configured. `tools:` narrows the set the
 #    agent sees.
 #
 # 3. MEMORY PIPELINE — `session_store.memory_pipeline` provisions a server-side
@@ -90,11 +90,17 @@ tools:
     function:
       type: agentbricks_memory
       store: ${var.memory_store}
-      # `actor` is omitted, so memories are per user: each request uses the
-      # caller's identity (user_id / actor_id, or the OBO user). Set
-      # `actor: <name>` instead to share one partition across all callers.
+      # `actor` is omitted, so memories are per verified user: the Apps-
+      # authenticated user (by email), or the OBO user on Model Serving. A
+      # `user_id` in the request body is ignored there, and a request with no
+      # verified identity is refused. This example has no OBO resource, so on
+      # Model Serving either add one or set `allow_client_identity: true`.
+      # Set `actor: <name>` instead to share one partition across all callers.
       # Optional: bind a subset. Omit to bind every memory tool.
       tools: [remember, recall, forget, list_memories]
+      # Trust the request's user_id when no verified identity exists. Any
+      # caller can then act as any user: only for trusted-backend callers.
+      # allow_client_identity: true
 
 agents:
   memory_agent: &memory_agent
