@@ -46,10 +46,12 @@ def _resolve_actor(actor: AnyVariable | None) -> str:
     """Resolve the memory ``actor`` — the partition these tools read and write.
 
     When ``actor`` is configured it is used verbatim. Otherwise the ambient
-    identity (deploy service principal / OBO user) is resolved. This is a single
-    partition captured for the life of the built tools — it is NOT per request, so
-    in a multi-user deployment configure a per-deployment ``actor`` to avoid
-    co-mingling different callers' memories.
+    identity of the current process (``current_user.me()``) is resolved.
+
+    With ``actor`` omitted this is only the local / notebook fallback, used when
+    a request carries no ``user_id``. On Databricks Apps and Model Serving the
+    per-request tools use the verified caller instead and never fall back to the
+    deployment's identity (see :class:`_PerRequestMemory`).
 
     Fails closed: if no ``actor`` is configured and the ambient identity cannot be
     resolved to a non-empty value, raise rather than silently reading/writing an
