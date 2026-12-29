@@ -26,8 +26,11 @@ memory:
       create_if_missing: true        # default
 ```
 
-Thread state is persisted in a Databricks Session Store. Sessions are owned by the
-resolved caller identity (`user_id` / `actor_id`, falling back to the thread id).
+Thread state is persisted in a Databricks Session Store. Each new session records
+an owner, which a memory pipeline uses to decide whose memory to distill it into.
+On Databricks Apps the owner is the Apps-authenticated caller (by email); on Model
+Serving and wherever no verified caller exists it falls back to the thread id. A
+`user_id` / `actor_id` in the request body sets the owner only for local runs.
 
 ## Memory tools
 

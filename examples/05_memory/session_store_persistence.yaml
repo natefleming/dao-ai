@@ -9,10 +9,10 @@
 # 1. CHECKPOINTER — `memory.checkpointer.session_store` persists conversation
 #    thread state (short-term, per-turn) in a Databricks **Session Store** via
 #    `DatabricksSessionStoreSaver`. Alternative to Lakebase/Postgres/in-memory.
-#    The saver requires a non-empty `actor_id`; dao-ai owns each session by the
-#    resolved caller identity (user_id/actor_id) — the library's "actor" — and
-#    falls back to the `thread_id` when no identity is present (matching the
-#    library's thread_config: `actor or session_id`), so no extra config needed.
+#    The saver requires a non-empty `actor_id`, the session owner. dao-ai sets
+#    it to the verified caller on Apps (by email) and otherwise falls back to
+#    the `thread_id` (matching the library's thread_config: `actor or
+#    session_id`); a request-body user_id sets it only for local runs.
 #
 # 2. MEMORY TOOLS — a first-class `agentbricks_memory` tool exposes the
 #    `remember` / `recall` / `forget` / `list_memories` tools backed by the

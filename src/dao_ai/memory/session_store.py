@@ -19,10 +19,11 @@ several places that only carry a ``thread_id`` (``get_state_snapshot_async``, th
 Apps session helpers, LangGraph internals), so :class:`_SessionScopedSaver`
 **defaults** ``actor_id`` to the ``thread_id`` when the caller didn't supply one —
 mirroring the library's own ``thread_config`` (``actor or session_id``). A
-supplied ``actor_id`` (e.g. the signed-in user, set in ``models.py`` from the
-``user_id``/``actor_id`` identity) is respected, so a user's sessions can be owned
-by them; because lookup is by ``session_id``, the ``thread_id``-only read paths
-still resolve the same session regardless.
+supplied ``actor_id`` (the session owner set in ``models.py`` by
+:func:`dao_ai.models.resolve_session_owner`: the verified caller on Apps, none on
+Model Serving, the request's user locally) is respected; because lookup is by
+``session_id``, the ``thread_id``-only read paths still resolve the same session
+regardless.
 """
 
 from __future__ import annotations

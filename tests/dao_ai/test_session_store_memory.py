@@ -341,6 +341,63 @@ class TestUserActorAliasing:
         assert ctx.actor_id == "carol@x.com"
         assert ctx.user_id == "carol@x_com"
 
+    def test_apps_session_owner_is_ingress_caller_not_body(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression (found live): on Apps the session owner came from the
+        request body, so a caller could open sessions owned by another user
+        and have a memory pipeline distill them into that user's memory."""
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        ctx = self._context(
+            {
+                "user_id": "victim@x.com",
+                "thread_id": "t6",
+                "headers": {
+                    "x-forwarded-preferred-username": "Mallory Example",
+                    "x-forwarded-email": "mallory@x.com",
+                },
+            }
+        )
+        assert ctx.actor_id == "mallory@x.com"
+
+    def test_apps_without_ingress_identity_leaves_owner_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        ctx = self._context({"user_id": "victim@x.com", "thread_id": "t7"})
+        assert getattr(ctx, "actor_id", None) is None
+
+    def test_model_serving_ignores_body_identity_for_owner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("DATABRICKS_APP_NAME", raising=False)
+        monkeypatch.setenv("IS_IN_DB_MODEL_SERVING_ENV", "true")
+        ctx = self._context({"actor_id": "victim@x.com", "thread_id": "t8"})
+        assert getattr(ctx, "actor_id", None) is None
+
+    def test_responses_path_uses_the_same_owner_rules(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from mlflow.types.responses import ResponsesAgentRequest
+
+        from dao_ai.models import LanggraphResponsesAgent
+
+        monkeypatch.setenv("DATABRICKS_APP_NAME", "app")
+        request = ResponsesAgentRequest(
+            input=[{"role": "user", "content": "hi"}],
+            custom_inputs={
+                "configurable": {
+                    "user_id": "victim@x.com",
+                    "thread_id": "t9",
+                    "headers": {"x-forwarded-email": "mallory@x.com"},
+                }
+            },
+        )
+        ctx = LanggraphResponsesAgent(MagicMock())._convert_request_to_context(request)
+        assert ctx.actor_id == "mallory@x.com"
+
     def test_no_actor_id_when_no_identity(self) -> None:
         # No identity -> no actor_id carried; the saver wrapper defaults it to
         # the thread_id for the Session Store backend.
