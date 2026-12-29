@@ -26,7 +26,7 @@ from langchain_core.tools import BaseTool, BaseToolkit
 from loguru import logger
 from pydantic import ConfigDict, Field
 
-from dao_ai.config import AnyVariable, value_of
+from dao_ai.config import DEFAULT_MEMORY_TOOLS, AnyVariable, value_of
 from dao_ai.models import resolve_caller_identity_from_headers
 from dao_ai.state import Context
 from dao_ai.utils import is_in_model_serving
@@ -236,7 +236,7 @@ def _per_request_tools(memory: _PerRequestMemory) -> list[BaseTool]:
 def create_agentbricks_memory_tools(
     store: AnyVariable | None = None,
     actor: AnyVariable | None = None,
-    tools: Sequence[str] | None = None,
+    tools: Sequence[str] = DEFAULT_MEMORY_TOOLS,
     allow_client_identity: bool = False,
 ) -> AgentbricksMemoryToolkit:
     """Create the agentbricks long-term memory toolkit.
@@ -252,9 +252,9 @@ def create_agentbricks_memory_tools(
         allow_client_identity: Also accept the request's ``user_id`` /
             ``actor_id`` when no verified identity exists. Only for deployments
             whose callers are trusted backends.
-        tools: Names of the memory tools to bind (``remember``, ``recall``,
-            ``forget``, ``list_memories``). When ``None``, every tool the library
-            provides is bound.
+        tools: Names of the memory tools to bind. Defaults to
+            :data:`DEFAULT_MEMORY_TOOLS` (all four: ``remember``, ``recall``,
+            ``forget``, ``list_memories``); pass a subset to narrow it.
 
     Returns:
         An :class:`AgentbricksMemoryToolkit` exposing the selected tools (empty
@@ -289,7 +289,7 @@ def create_agentbricks_memory_tools(
             provided.append(wrapper)
     selected: list[BaseTool] = provided
     # An unbound store yields no tools; there is nothing to select from then.
-    if tools is not None and provided:
+    if provided:
         available: set[str] = {tool.name for tool in provided}
         missing: list[str] = [name for name in tools if name not in available]
         if missing:

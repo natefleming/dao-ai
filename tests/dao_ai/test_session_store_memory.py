@@ -156,6 +156,22 @@ class TestAgentbricksMemoryTools:
         ]
         assert (stub_agentkit["actor"], stub_agentkit["store"]) == ("alice", "my-store")
 
+    def test_defaults_to_all_four_tools_and_can_be_overridden(
+        self, stub_agentkit
+    ) -> None:
+        from dao_ai.config import DEFAULT_MEMORY_TOOLS
+        from dao_ai.tools import create_agentbricks_memory_tools
+
+        assert AgentbricksMemoryToolModel(store="s-store", actor="alice").tools == (
+            list(DEFAULT_MEMORY_TOOLS)
+        )
+        default = create_agentbricks_memory_tools(store="s-store", actor="alice")
+        assert [t.name for t in default.get_tools()] == list(DEFAULT_MEMORY_TOOLS)
+        narrowed = create_agentbricks_memory_tools(
+            store="s-store", actor="alice", tools=["recall"]
+        )
+        assert [t.name for t in narrowed.get_tools()] == ["recall"]
+
     def test_tools_subset_keeps_library_order(self, stub_agentkit) -> None:
         model = AgentbricksMemoryToolModel(
             store="my-store", actor="alice", tools=["list_memories", "recall"]

@@ -96,8 +96,8 @@ tools:
       # verified identity is refused. This example has no OBO resource, so on
       # Model Serving either add one or set `allow_client_identity: true`.
       # Set `actor: <name>` instead to share one partition across all callers.
-      # Optional: bind a subset. Omit to bind every memory tool.
-      tools: [remember, recall, forget, list_memories]
+      # All four memory tools are bound by default. To narrow the set:
+      # tools: [remember, recall]
       # Trust the request's user_id when no verified identity exists. Any
       # caller can then act as any user: only for trusted-backend callers.
       # allow_client_identity: true
@@ -135,6 +135,16 @@ app:
   name: session_store_dao
   description: "Chat agent with Databricks Session Store checkpointing + memory tools"
   log_level: INFO
+  # Model Serving: add a service principal. dao-ai grants the stores to it at
+  # deploy; the endpoint's auto-generated identity cannot be granted, so every
+  # request fails on store access without one. (Apps use the App's own SP.)
+  # service_principal:
+  #   client_id: {scope: my_scope, secret: MY_CLIENT_ID}
+  #   client_secret: {scope: my_scope, secret: MY_CLIENT_SECRET}
+  # Optional: persist traces to Unity Catalog tables.
+  # trace_location:
+  #   schema: *demo_schema
+  #   warehouse: <sql-warehouse-id>
 
   registered_model:
     schema: *demo_schema
