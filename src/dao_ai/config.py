@@ -7908,6 +7908,14 @@ AgentbricksMemoryToolName: TypeAlias = Literal[
     "remember", "recall", "forget", "list_memories"
 ]
 
+DEFAULT_MEMORY_TOOLS: tuple[AgentbricksMemoryToolName, ...] = (
+    "remember",
+    "recall",
+    "forget",
+    "list_memories",
+)
+"""Memory tools bound when ``tools`` is not given: all four."""
+
 _AGENTBRICKS_STORE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{1,53})[a-z0-9]")
 
 
@@ -7963,12 +7971,12 @@ class AgentbricksMemoryToolModel(BaseFunctionModel):
             "of the deployment."
         ),
     )
-    tools: Optional[list[AgentbricksMemoryToolName]] = Field(
-        default=None,
+    tools: list[AgentbricksMemoryToolName] = Field(
+        default_factory=lambda: list(DEFAULT_MEMORY_TOOLS),
         min_length=1,
         description=(
-            "Subset of memory tools to bind: remember, recall, forget, "
-            "list_memories. When omitted, every tool the library provides is bound."
+            "Memory tools to bind. Defaults to all four: remember, recall, forget, "
+            "list_memories. Set a subset to narrow it."
         ),
     )
     allow_client_identity: bool = Field(

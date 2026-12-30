@@ -924,27 +924,19 @@
           "title": "Actor"
         },
         "tools": {
-          "anyOf": [
-            {
-              "items": {
-                "enum": [
-                  "remember",
-                  "recall",
-                  "forget",
-                  "list_memories"
-                ],
-                "type": "string"
-              },
-              "minItems": 1,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Subset of memory tools to bind: remember, recall, forget, list_memories. When omitted, every tool the library provides is bound.",
-          "title": "Tools"
+          "description": "Memory tools to bind. Defaults to all four: remember, recall, forget, list_memories. Set a subset to narrow it.",
+          "items": {
+            "enum": [
+              "remember",
+              "recall",
+              "forget",
+              "list_memories"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Tools",
+          "type": "array"
         },
         "allow_client_identity": {
           "default": false,

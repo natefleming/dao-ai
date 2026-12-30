@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -81,6 +82,7 @@ from dao_ai.messages import (
     last_human_message,
 )
 from dao_ai.state import Context, SessionState, context_configurable_fields
+from dao_ai.utils import is_in_model_serving
 
 
 def _extract_reasoning_text(block: dict[str, Any]) -> str | None:
@@ -277,6 +279,28 @@ def resolve_caller_identity_from_headers(headers: dict[str, Any] | None) -> str 
         if value:
             return str(value)
     return None
+
+
+def resolve_session_owner(
+    identity: str | None, headers: dict[str, Any] | None
+) -> str | None:
+    """The owner to record on a new Databricks Session Store session.
+
+    Session ownership feeds memory pipelines, which distill a session into its
+    owner's long-term memory, so it must not come from the request body when a
+    caller can set that freely:
+
+    * Databricks Apps: the ingress-verified caller
+      (:func:`resolve_caller_identity_from_headers`).
+    * Model Serving: no verified identity is available per request, so
+      ``None`` (the saver then owns the session by its thread id).
+    * Local / notebook: ``identity`` (the request's user, unchanged).
+    """
+    if os.getenv("DATABRICKS_APP_NAME"):
+        return resolve_caller_identity_from_headers(headers)
+    if is_in_model_serving():
+        return None
+    return identity
 
 
 def _extract_text_content(content: str | list[dict[str, Any]]) -> str:
@@ -884,14 +908,14 @@ class LanggraphChatModel(ChatModel):
         if not thread_id:
             thread_id = str(uuid.uuid4())
 
-        # Carry the resolved identity as actor_id so the Databricks Session Store
-        # checkpointer owns each session by the signed-in user (the library's
-        # "actor"); identity-less internal read paths fall back to thread_id in the
-        # saver. Inert for thread_id-keyed checkpointers (Postgres/Lakebase/memory).
-        # (actor_id was consumed into user_id above as its alias; `identity` is the
-        # un-normalized principal so the session is owned by the real user.)
-        if identity:
-            configurable["actor_id"] = identity
+        # Record the verified caller as the Databricks Session Store session owner
+        # (the library's "actor"); memory pipelines distill a session into its
+        # owner's memory, so on Apps / Model Serving the request body is not
+        # trusted for this. Without an owner the saver falls back to thread_id.
+        # Inert for thread_id-keyed checkpointers (Postgres/Lakebase/memory).
+        owner: str | None = resolve_session_owner(identity, configurable.get("headers"))
+        if owner:
+            configurable["actor_id"] = owner
 
         # All remaining configurable values become top-level context attributes
         return Context(
@@ -2255,14 +2279,14 @@ class LanggraphResponsesAgent(ResponsesAgent):
             # Generate new thread_id if neither provided
             thread_id = str(uuid.uuid4())
 
-        # Carry the resolved identity as actor_id so the Databricks Session Store
-        # checkpointer owns each session by the signed-in user (the library's
-        # "actor"); identity-less internal read paths fall back to thread_id in the
-        # saver. Inert for thread_id-keyed checkpointers (Postgres/Lakebase/memory).
-        # (actor_id was consumed into user_id_value above as its alias; `identity`
-        # is the un-normalized principal so the session is owned by the real user.)
-        if identity:
-            configurable["actor_id"] = identity
+        # Record the verified caller as the Databricks Session Store session owner
+        # (the library's "actor"); memory pipelines distill a session into its
+        # owner's memory, so on Apps / Model Serving the request body is not
+        # trusted for this. Without an owner the saver falls back to thread_id.
+        # Inert for thread_id-keyed checkpointers (Postgres/Lakebase/memory).
+        owner: str | None = resolve_session_owner(identity, configurable.get("headers"))
+        if owner:
+            configurable["actor_id"] = owner
 
         # All remaining configurable values become top-level context attributes
         logger.trace(
