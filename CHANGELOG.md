@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
 ### Security
 
 - **Session Store session owners are no longer taken from the request body on Apps or Model Serving.** A memory pipeline distills a session into its owner's long-term memory, so a caller could previously send another user's `user_id`, open a session owned by them, and have its content distilled into that user's memories. The owner is now the Apps-authenticated caller (by email). On Model Serving, where no verified caller is available per request, the session falls back to being owned by its thread id. Local runs are unchanged. Resuming existing threads is unaffected, because sessions are looked up by id.
